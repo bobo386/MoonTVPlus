@@ -17,7 +17,9 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import React, {
   startTransition,
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -34,6 +36,17 @@ import {
   subscribeToDataUpdates,
 } from '@/lib/db.client';
 import { SearchResult } from '@/lib/types';
+import {
+  clearPansouReturnSnapshot,
+  clearSearchReturnSnapshot,
+  computeDesiredViewportOffset,
+  consumeSearchReturnSnapshot,
+  getPageScrollTop,
+  mergeRestoredResultsWithCache,
+  saveSearchReturnSnapshot,
+  scrollPageTo,
+  SearchReturnSnapshot,
+} from '@/lib/search-return-state';
 import {
   appendSpecialSourceParam,
   isSpecialSourceContext,
@@ -59,6 +72,9 @@ import { loadTraditionalToSimplifiedConverter } from '@/lib/danmaku/traditional-
 const PANSOU_CLOUD_TYPE_OPTIONS = Object.entries(CLOUD_TYPE_NAMES).map(
   ([value, label]) => ({ value, label })
 );
+
+const useIsomorphicLayoutEffect =
+  typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
 type SearchCachePayload = {
   status: 'complete' | 'partial';
@@ -146,22 +162,49 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
   const privateLibraryOnlyLoadedRef = useRef(false);
   const advancedButtonRefs = useRef<HTMLButtonElement[]>([]);
   const advancedDropdownRefs = useRef<HTMLDivElement[]>([]);
+  const itemNodesRef = useRef<Map<string, HTMLElement>>(new Map());
+  const pendingScrollRestoreRef = useRef<SearchReturnSnapshot | null>(null);
+  const restoredSnapshotGuardRef = useRef<{
+    query: string;
+    rawQuery?: string;
+    privateLibraryOnly: boolean;
+  } | null>(null);
+  const [highlightedItemKey, setHighlightedItemKey] = useState<string | null>(
+    null
+  );
+
+  const registerItemNode = useCallback(
+    (key: string, node: HTMLElement | null) => {
+      if (node) {
+        itemNodesRef.current.set(key, node);
+      } else {
+        itemNodesRef.current.delete(key);
+      }
+    },
+    []
+  );
 
   // 生成缓存键
-  const getCacheKey = (query: string) => {
+  const getCacheKey = (
+    query: string,
+    privateOnlyOverride: boolean = privateLibraryOnly
+  ) => {
     const suffixParts = [
       isSpecialSourceContext() ? 'special' : '',
-      privateLibraryOnly ? 'private' : '',
+      privateOnlyOverride ? 'private' : '',
     ].filter(Boolean);
     const suffix = suffixParts.length > 0 ? `_${suffixParts.join('_')}` : '';
     return `search_cache_${query.trim()}${suffix}`;
   };
 
   // 从 sessionStorage 获取完整缓存的搜索结果（partial 只给播放页快速启动使用）
-  const getCachedResults = (query: string): SearchResult[] | null => {
+  const getCachedResults = (
+    query: string,
+    privateOnlyOverride: boolean = privateLibraryOnly
+  ): SearchResult[] | null => {
     if (typeof window === 'undefined') return null;
     try {
-      const cacheKey = getCacheKey(query);
+      const cacheKey = getCacheKey(query, privateOnlyOverride);
       const cached = sessionStorage.getItem(cacheKey);
       if (!cached) return null;
 
@@ -201,9 +244,55 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     if (!query || !eventSourceRef.current || !isLoading) return;
 
     const snapshot = searchResults.concat(pendingResultsRef.current);
-    if (snapshot.length > 20) {
+    if (snapshot.length > 0) {
       setCachedResults(query, snapshot, 'partial');
     }
+  };
+
+  const handleBeforeNavigateToVideo = (
+    itemKey: string,
+    index: number,
+    options?: { inNewTab?: boolean }
+  ) => {
+    savePartialCacheForPlayback();
+
+    const query = (currentQueryRef.current || submittedSearchQuery).trim();
+    const fullResults =
+      pendingResultsRef.current.length > 0
+        ? searchResults.concat(pendingResultsRef.current)
+        : searchResults;
+
+    if (options?.inNewTab || !query || fullResults.length === 0) {
+      return;
+    }
+
+    const targetNode = itemNodesRef.current.get(itemKey);
+    const rectTop = targetNode ? targetNode.getBoundingClientRect().top : null;
+
+    saveSearchReturnSnapshot({
+      version: 1,
+      searchBase,
+      query,
+      rawQuery: searchParams.get('q') || query,
+      activeTab: 'video',
+      privateLibraryOnly,
+      exactSearch,
+      viewMode,
+      resultDisplayMode,
+      filterAll,
+      filterAgg,
+      expandedSourceTags,
+      results: fullResults,
+      totalSources: totalSources || 1,
+      completedSources: completedSources || 1,
+      scrollTop: getPageScrollTop(),
+      viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1280,
+      viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 800,
+      focusedItemKey: itemKey,
+      focusedIndex: index,
+      focusedItemOffsetTop: rectTop,
+      savedAt: Date.now(),
+    });
   };
 
   // 清除指定查询的缓存
@@ -919,6 +1008,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
 
   const renderListItem = (item: {
     key: string;
+    index: number;
     title: string;
     poster: string;
     year?: string;
@@ -950,6 +1040,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
       sourceTags.length - visibleSourceTags.length
     );
     const description = (item.desc || '').trim();
+    const isHighlighted = highlightedItemKey === item.key;
     const itemUrl = getSearchResultUrl({
       title: item.title,
       year: item.year,
@@ -963,12 +1054,20 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     return (
       <button
         key={item.key}
+        ref={(el) => registerItemNode(item.key, el)}
+        data-search-item-key={item.key}
         type='button'
         onClick={() => {
-          savePartialCacheForPlayback();
+          handleBeforeNavigateToVideo(item.key, item.index, {
+            inNewTab: false,
+          });
           router.push(itemUrl);
         }}
-        className='group w-full rounded-2xl border border-gray-200/80 bg-white/90 p-3 text-left shadow-sm transition-all hover:border-green-300 hover:shadow-md dark:border-gray-700 dark:bg-gray-900/70 dark:hover:border-green-700'
+        className={`group w-full rounded-2xl border bg-white/90 p-3 text-left shadow-sm transition-all hover:border-green-300 hover:shadow-md dark:bg-gray-900/70 dark:hover:border-green-700 ${
+          isHighlighted
+            ? 'border-green-500 ring-2 ring-green-500/80 ring-offset-2 dark:border-green-400 dark:ring-green-400/80 dark:ring-offset-gray-950'
+            : 'border-gray-200/80 dark:border-gray-700'
+        }`}
       >
         <div className='flex items-start gap-4'>
           <div className='relative h-32 w-24 shrink-0 overflow-hidden rounded-xl bg-gray-100 dark:bg-gray-800'>
@@ -1081,6 +1180,143 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     }
   }, [activeTab]);
 
+  const urlTypeParam = searchParams.get('type');
+  const resolvedUrlTab: 'video' | 'pansou' | 'acg' = isSpecialEntry
+    ? 'video'
+    : urlTypeParam === 'pansou'
+    ? 'pansou'
+    : urlTypeParam === 'acg'
+    ? 'acg'
+    : 'video';
+
+  // 从播放页返回时：在绘制前同步恢复搜索结果与筛选状态，避免闪现首行或重新流式请求
+  useIsomorphicLayoutEffect(() => {
+    if (!submittedSearchQuery) {
+      clearSearchReturnSnapshot();
+      return;
+    }
+
+    const snapshot = consumeSearchReturnSnapshot({
+      searchBase,
+      query: submittedSearchQuery,
+      activeTab: resolvedUrlTab,
+    });
+    if (!snapshot) return;
+
+    const effectivePrivateOnly = isSpecialEntry
+      ? false
+      : snapshot.privateLibraryOnly;
+    const cachedComplete = getCachedResults(
+      snapshot.query,
+      effectivePrivateOnly
+    );
+    const mergedResults = mergeRestoredResultsWithCache(
+      snapshot.results,
+      cachedComplete
+    );
+    if (mergedResults.length === 0) return;
+
+    restoredSnapshotGuardRef.current = {
+      query: snapshot.query,
+      rawQuery: snapshot.rawQuery,
+      privateLibraryOnly: effectivePrivateOnly,
+    };
+    pendingScrollRestoreRef.current = snapshot;
+    currentQueryRef.current = snapshot.query;
+
+    setSearchQuery(snapshot.query);
+    setSearchResults(mergedResults);
+    setShowResults(true);
+    setShowSuggestions(false);
+    setIsLoading(false);
+    setIsFromCache(true);
+    setTotalSources(snapshot.totalSources || 1);
+    setCompletedSources(snapshot.completedSources || 1);
+    setViewMode(snapshot.viewMode);
+    setResultDisplayMode(snapshot.resultDisplayMode);
+    setFilterAll(snapshot.filterAll);
+    setFilterAgg(snapshot.filterAgg);
+    setExpandedSourceTags(snapshot.expandedSourceTags || {});
+    setExactSearch(snapshot.exactSearch);
+    setPrivateLibraryOnly(effectivePrivateOnly);
+    setHighlightedItemKey(snapshot.focusedItemKey);
+  }, [searchBase, submittedSearchQuery, resolvedUrlTab]);
+
+  // 高亮刚观看返回的影片卡片，便于视线定位后自然消退
+  useEffect(() => {
+    if (!highlightedItemKey) return;
+    const timer = window.setTimeout(() => {
+      setHighlightedItemKey(null);
+    }, 2400);
+    return () => window.clearTimeout(timer);
+  }, [highlightedItemKey]);
+
+  // 列表 DOM 渲染就绪后精确恢复滚动位置与卡片视口锚点（兼容桌面/移动端与虚拟网格）
+  useIsomorphicLayoutEffect(() => {
+    const snapshot = pendingScrollRestoreRef.current;
+    if (!snapshot || !showResults || searchResults.length === 0) return;
+
+    let userInteracted = false;
+    let raf1: number | null = null;
+    let raf2: number | null = null;
+
+    const markUserInteraction = () => {
+      userInteracted = true;
+    };
+
+    const applyRestorePosition = () => {
+      if (userInteracted || typeof window === 'undefined') return;
+
+      const desiredOffset = computeDesiredViewportOffset(
+        snapshot.focusedItemOffsetTop,
+        window.innerHeight,
+        window.innerWidth
+      );
+      const targetNode = snapshot.focusedItemKey
+        ? itemNodesRef.current.get(snapshot.focusedItemKey)
+        : null;
+
+      if (targetNode) {
+        const rect = targetNode.getBoundingClientRect();
+        if (rect.height > 0) {
+          const nextTop = getPageScrollTop() + rect.top - desiredOffset;
+          scrollPageTo(nextTop);
+          setShowBackToTop(Math.max(0, nextTop) > 300);
+          return;
+        }
+      }
+
+      scrollPageTo(snapshot.scrollTop);
+      setShowBackToTop(snapshot.scrollTop > 300);
+    };
+
+    // 先恢复保存的 scrollTop，再基于目标卡片 DOM 精确校准
+    scrollPageTo(snapshot.scrollTop);
+    applyRestorePosition();
+
+    window.addEventListener('wheel', markUserInteraction, { passive: true });
+    window.addEventListener('touchmove', markUserInteraction, {
+      passive: true,
+    });
+    window.addEventListener('keydown', markUserInteraction, { passive: true });
+
+    raf1 = window.requestAnimationFrame(() => {
+      applyRestorePosition();
+      raf2 = window.requestAnimationFrame(() => {
+        applyRestorePosition();
+        pendingScrollRestoreRef.current = null;
+      });
+    });
+
+    return () => {
+      window.removeEventListener('wheel', markUserInteraction);
+      window.removeEventListener('touchmove', markUserInteraction);
+      window.removeEventListener('keydown', markUserInteraction);
+      if (raf1 != null) window.cancelAnimationFrame(raf1);
+      if (raf2 != null) window.cancelAnimationFrame(raf2);
+    };
+  }, [showResults, searchResults.length, viewMode, resultDisplayMode]);
+
   useEffect(() => {
     // 获取用户权限
     const authInfo = getAuthInfoFromBrowserCookie();
@@ -1126,18 +1362,20 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
         setUseFluidSearch(defaultFluidSearch);
       }
 
-      // 读取精确搜索设置
-      const savedExactSearch = localStorage.getItem('exactSearch');
-      if (savedExactSearch !== null) {
-        setExactSearch(savedExactSearch === 'true');
-      }
+      if (!restoredSnapshotGuardRef.current) {
+        // 读取精确搜索设置
+        const savedExactSearch = localStorage.getItem('exactSearch');
+        if (savedExactSearch !== null) {
+          setExactSearch(savedExactSearch === 'true');
+        }
 
-      const savedPrivateLibraryOnly = localStorage.getItem(
-        'searchPrivateLibraryOnly'
-      );
-      // /under 特殊源入口只搜影视源，一律关掉「只搜私人影库」（跳过 localStorage 恢复）
-      if (!isSpecialEntry && savedPrivateLibraryOnly !== null) {
-        setPrivateLibraryOnly(savedPrivateLibraryOnly === 'true');
+        const savedPrivateLibraryOnly = localStorage.getItem(
+          'searchPrivateLibraryOnly'
+        );
+        // /under 特殊源入口只搜影视源，一律关掉「只搜私人影库」（跳过 localStorage 恢复）
+        if (!isSpecialEntry && savedPrivateLibraryOnly !== null) {
+          setPrivateLibraryOnly(savedPrivateLibraryOnly === 'true');
+        }
       }
       privateLibraryOnlyLoadedRef.current = true;
       setPrivateLibraryOnlyReady(true);
@@ -1151,41 +1389,23 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
       }
     );
 
-    // 获取滚动位置的函数 - 专门针对 body 滚动
-    const getScrollTop = () => {
-      return document.body.scrollTop || 0;
-    };
-
-    // 使用 requestAnimationFrame 持续检测滚动位置
-    let isRunning = false;
-    const checkScrollPosition = () => {
-      if (!isRunning) return;
-
-      const scrollTop = getScrollTop();
-      const shouldShow = scrollTop > 300;
-      setShowBackToTop(shouldShow);
-
-      requestAnimationFrame(checkScrollPosition);
-    };
-
-    // 启动持续检测
-    isRunning = true;
-    checkScrollPosition();
-
-    // 监听 body 元素的滚动事件
+    // 监听滚动位置（兼容 document.body 与 window / documentElement）
     const handleScroll = () => {
-      const scrollTop = getScrollTop();
-      setShowBackToTop(scrollTop > 300);
+      setShowBackToTop(getPageScrollTop() > 300);
     };
 
+    handleScroll();
     document.body.addEventListener('scroll', handleScroll, { passive: true });
+    document.documentElement.addEventListener('scroll', handleScroll, {
+      passive: true,
+    });
+    window.addEventListener('scroll', handleScroll, { passive: true });
 
     return () => {
       unsubscribe();
-      isRunning = false; // 停止 requestAnimationFrame 循环
-
-      // 移除 body 滚动事件监听器
       document.body.removeEventListener('scroll', handleScroll);
+      document.documentElement.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('scroll', handleScroll);
     };
   }, []);
 
@@ -1304,6 +1524,18 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
       setSearchQuery(query);
 
       const trimmed = query.trim();
+
+      if (!forceRefresh && restoredSnapshotGuardRef.current) {
+        const guard = restoredSnapshotGuardRef.current;
+        restoredSnapshotGuardRef.current = null;
+        const guardMatchesQuery =
+          guard.query.trim() === trimmed ||
+          (guard.rawQuery && guard.rawQuery.trim() === trimmed);
+        if (guardMatchesQuery && guard.privateLibraryOnly === privateLibraryOnly) {
+          addSearchHistory(query);
+          return;
+        }
+      }
 
       // 检查是否有缓存且不是强制刷新
       if (!forceRefresh) {
@@ -1607,6 +1839,14 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
       }
     }
 
+    // 主动发起新搜索：清理旧返回快照并回到列表顶部
+    clearSearchReturnSnapshot();
+    clearPansouReturnSnapshot();
+    pendingScrollRestoreRef.current = null;
+    restoredSnapshotGuardRef.current = null;
+    setHighlightedItemKey(null);
+    scrollPageTo(0);
+
     // 回显搜索框
     setSearchQuery(trimmed);
     setShowResults(true);
@@ -1646,6 +1886,13 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
         }
       }
     }
+
+    clearSearchReturnSnapshot();
+    clearPansouReturnSnapshot();
+    pendingScrollRestoreRef.current = null;
+    restoredSnapshotGuardRef.current = null;
+    setHighlightedItemKey(null);
+    scrollPageTo(0);
 
     setSearchQuery(processedSuggestion);
     setShowSuggestions(false);
@@ -1789,19 +2036,29 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
   // 返回顶部功能
   const scrollToTop = () => {
     try {
-      // 根据调试结果，真正的滚动容器是 document.body
       document.body.scrollTo({
         top: 0,
         behavior: 'smooth',
       });
+      document.documentElement.scrollTo({
+        top: 0,
+        behavior: 'smooth',
+      });
+      window.scrollTo({
+        top: 0,
+        behavior: 'smooth',
+      });
     } catch (error) {
-      // 如果平滑滚动完全失败，使用立即滚动
-      document.body.scrollTop = 0;
+      scrollPageTo(0);
     }
   };
 
   // 处理标签切换
   const handleTabChange = (newTab: 'video' | 'pansou' | 'acg') => {
+    clearSearchReturnSnapshot();
+    clearPansouReturnSnapshot();
+    pendingScrollRestoreRef.current = null;
+    setHighlightedItemKey(null);
     setActiveTab(newTab);
 
     // 如果有搜索关键词，更新 URL
@@ -1860,6 +2117,12 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
                   if (!trimmed) return;
 
                   // 回显搜索框
+                  clearSearchReturnSnapshot();
+                  clearPansouReturnSnapshot();
+                  pendingScrollRestoreRef.current = null;
+                  restoredSnapshotGuardRef.current = null;
+                  setHighlightedItemKey(null);
+                  scrollPageTo(0);
                   setSearchQuery(trimmed);
                   setShowResults(true);
                   setShowSuggestions(false);
@@ -2149,6 +2412,10 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
                       {searchQuery && (
                         <button
                           onClick={() => {
+                            clearSearchReturnSnapshot();
+                            pendingScrollRestoreRef.current = null;
+                            restoredSnapshotGuardRef.current = null;
+                            setHighlightedItemKey(null);
                             setForceRefresh(true);
                           }}
                           disabled={isLoading}
@@ -2301,7 +2568,10 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
 
                       const resultChildren =
                         viewMode === 'agg'
-                          ? filteredAggResults.map(([mapKey, group]) => {
+                          ? filteredAggResults.map(([mapKey, group], index) => {
+                              const itemKey = `agg-${mapKey}`;
+                              const isHighlighted =
+                                highlightedItemKey === itemKey;
                               const title = group[0]?.title || '';
                               const poster = group[0]?.poster || '';
                               const year = group[0]?.year || 'unknown';
@@ -2339,7 +2609,8 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
 
                               if (resultDisplayMode === 'list') {
                                 return renderListItem({
-                                  key: `agg-${mapKey}`,
+                                  key: itemKey,
+                                  index,
                                   title,
                                   poster,
                                   year,
@@ -2358,12 +2629,25 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
                               }
 
                               return (
-                                <div key={`agg-${mapKey}`} className='w-full'>
+                                <div
+                                  key={itemKey}
+                                  ref={(el) => registerItemNode(itemKey, el)}
+                                  data-search-item-key={itemKey}
+                                  className={`w-full rounded-xl transition-shadow duration-500 ${
+                                    isHighlighted
+                                      ? 'ring-2 ring-green-500/85 ring-offset-2 dark:ring-green-400/85 dark:ring-offset-gray-950'
+                                      : ''
+                                  }`}
+                                >
                                   <VideoCard
                                     ref={getGroupRef(mapKey)}
                                     from='search'
-                                    onBeforeNavigate={
-                                      savePartialCacheForPlayback
+                                    onBeforeNavigate={(opts) =>
+                                      handleBeforeNavigateToVideo(
+                                        itemKey,
+                                        index,
+                                        opts
+                                      )
                                     }
                                     isAggregate={true}
                                     title={title}
@@ -2390,7 +2674,10 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
                                 </div>
                               );
                             })
-                          : filteredAllResults.map((item) => {
+                          : filteredAllResults.map((item, index) => {
+                              const itemKey = `all-${item.source}-${item.id}`;
+                              const isHighlighted =
+                                highlightedItemKey === itemKey;
                               const type =
                                 getEpisodeCount(item) > 1 ? 'tv' : 'movie';
                               const itemIsAnime = isAnimeCategoryText(
@@ -2400,7 +2687,8 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
 
                               if (resultDisplayMode === 'list') {
                                 return renderListItem({
-                                  key: `all-${item.source}-${item.id}`,
+                                  key: itemKey,
+                                  index,
                                   id: item.id,
                                   title: item.title,
                                   poster: item.poster,
@@ -2421,13 +2709,23 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
 
                               return (
                                 <div
-                                  key={`all-${item.source}-${item.id}`}
-                                  className='w-full'
+                                  key={itemKey}
+                                  ref={(el) => registerItemNode(itemKey, el)}
+                                  data-search-item-key={itemKey}
+                                  className={`w-full rounded-xl transition-shadow duration-500 ${
+                                    isHighlighted
+                                      ? 'ring-2 ring-green-500/85 ring-offset-2 dark:ring-green-400/85 dark:ring-offset-gray-950'
+                                      : ''
+                                  }`}
                                 >
                                   <VideoCard
                                     id={item.id}
-                                    onBeforeNavigate={
-                                      savePartialCacheForPlayback
+                                    onBeforeNavigate={(opts) =>
+                                      handleBeforeNavigateToVideo(
+                                        itemKey,
+                                        index,
+                                        opts
+                                      )
                                     }
                                     title={item.title}
                                     poster={item.poster}
@@ -2451,10 +2749,47 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
                             });
 
                       if (useVirtualGrid) {
+                        const restoreSnapshot = pendingScrollRestoreRef.current;
+                        const restoreTargetIndex = (() => {
+                          if (!restoreSnapshot) return null;
+                          if (restoreSnapshot.focusedItemKey) {
+                            const matchedIdx =
+                              viewMode === 'agg'
+                                ? filteredAggResults.findIndex(
+                                    ([mapKey]) =>
+                                      `agg-${mapKey}` ===
+                                      restoreSnapshot.focusedItemKey
+                                  )
+                                : filteredAllResults.findIndex(
+                                    (item) =>
+                                      `all-${item.source}-${item.id}` ===
+                                      restoreSnapshot.focusedItemKey
+                                  );
+                            if (matchedIdx >= 0) return matchedIdx;
+                          }
+                          return restoreSnapshot.focusedIndex;
+                        })();
+                        const restoreOffsetTop = restoreSnapshot
+                          ? computeDesiredViewportOffset(
+                              restoreSnapshot.focusedItemOffsetTop,
+                              typeof window !== 'undefined'
+                                ? window.innerHeight
+                                : restoreSnapshot.viewportHeight,
+                              typeof window !== 'undefined'
+                                ? window.innerWidth
+                                : restoreSnapshot.viewportWidth
+                            )
+                          : null;
+
                         return (
                           <VirtualScrollableGrid
                             key={`search-results-virtual-${viewMode}`}
                             gridClassName={gridClassName}
+                            initialTargetIndex={restoreTargetIndex}
+                            initialTargetOffsetTop={restoreOffsetTop}
+                            initialScrollTop={
+                              restoreSnapshot ? restoreSnapshot.scrollTop : null
+                            }
                           >
                             {resultChildren}
                           </VirtualScrollableGrid>
@@ -2533,6 +2868,12 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
                   <div key={item} className='relative group'>
                     <button
                       onClick={() => {
+                        clearSearchReturnSnapshot();
+                        clearPansouReturnSnapshot();
+                        pendingScrollRestoreRef.current = null;
+                        restoredSnapshotGuardRef.current = null;
+                        setHighlightedItemKey(null);
+                        scrollPageTo(0);
                         setSearchQuery(item);
                         setShowResults(true);
                         // 立即设置加载状态，避免显示"未找到相关结果"

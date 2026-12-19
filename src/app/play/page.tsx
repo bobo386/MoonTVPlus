@@ -67,6 +67,7 @@ import {
 } from '@/lib/db.client';
 import { getDoubanDetail } from '@/lib/douban.client';
 import { isEpisodeHiddenByFilter, normalizeEpisodeFilterConfig } from '@/lib/episode-filter';
+import { hasPendingReturnToSearch } from '@/lib/search-return-state';
 import { appendSpecialSourceParam, isSpecialSourceContext } from '@/lib/special-source.client';
 import {
   buildEpisodeProgressContentKey,
@@ -6013,7 +6014,7 @@ function PlayPageClient() {
         newUrl.searchParams.set('id', currentId);
         newUrl.searchParams.delete('prefer');
         newUrl.searchParams.delete('fileName');
-        window.history.replaceState({}, '', newUrl.toString());
+        window.history.replaceState(window.history.state, '', newUrl.toString());
 
         setLoadingStage('ready');
         setLoadingMessage('✨ 准备就绪，即将开始播放...');
@@ -6296,7 +6297,7 @@ function PlayPageClient() {
       if (detailData.metadataSource !== 'file') {
         newUrl.searchParams.delete('fileName');
       }
-      window.history.replaceState({}, '', newUrl.toString());
+      window.history.replaceState(window.history.state, '', newUrl.toString());
 
       setLoadingStage('ready');
       setLoadingMessage('✨ 准备就绪，即将开始播放...');
@@ -6681,7 +6682,7 @@ function PlayPageClient() {
       } else {
         newUrl.searchParams.delete('line');
       }
-      window.history.replaceState({}, '', newUrl.toString());
+      window.history.replaceState(window.history.state, '', newUrl.toString());
 
       // 如果是小雅源，检查并应用纠错信息
       let finalTitle = newDetail.title || newTitle;
@@ -6869,7 +6870,7 @@ function PlayPageClient() {
       // URL 带上网选线路，分享/刷新都从这条线路进
       const newUrl = new URL(window.location.href);
       newUrl.searchParams.set('line', lineInfo.name);
-      window.history.replaceState({}, '', newUrl.toString());
+      window.history.replaceState(window.history.state, '', newUrl.toString());
 
       // 立即把线路写进播放记录：选集沿用原记录，只换线路
       try {
@@ -11362,11 +11363,25 @@ function PlayPageClient() {
               {/* 操作按钮 */}
               <div className='space-y-3'>
                 <button
-                  onClick={() =>
-                    videoTitle
-                      ? router.push(`/search?q=${encodeURIComponent(videoTitle)}`)
-                      : router.back()
-                  }
+                  onClick={() => {
+                    if (
+                      typeof window !== 'undefined' &&
+                      window.history.length > 1 &&
+                      hasPendingReturnToSearch()
+                    ) {
+                      window.history.back();
+                      return;
+                    }
+                    if (videoTitle) {
+                      router.push(
+                        appendSpecialSourceParam(
+                          `/search?q=${encodeURIComponent(videoTitle)}`
+                        )
+                      );
+                    } else {
+                      router.back();
+                    }
+                  }}
                   className='flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-green-500 to-emerald-600 px-6 py-3 font-medium text-white shadow-lg transition-all duration-200 hover:scale-105 hover:from-green-600 hover:to-emerald-700 hover:shadow-xl'
                 >
                   {videoTitle ? (

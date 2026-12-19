@@ -1,6 +1,8 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+
+import { getPageScrollTop, scrollPageTo } from '@/lib/search-return-state';
 
 interface VirtualScrollableGridProps {
   children: React.ReactNode[];
@@ -13,30 +15,29 @@ interface VirtualScrollableGridProps {
   minItemWidth?: number;
   /** >= 640px max content width (px) to derive columns */
   maxContentWidth?: number;
+  /** Optional index of item to mount & scroll into view before first paint */
+  initialTargetIndex?: number | null;
+  /** Desired viewport offset (px) for initialTargetIndex */
+  initialTargetOffsetTop?: number | null;
+  /** Optional saved scrollTop to restore when returning from playback */
+  initialScrollTop?: number | null;
 }
 
-const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(min, n));
+const clamp = (n: number, min: number, max: number) =>
+  Math.min(max, Math.max(min, n));
 
 const DEFAULT_ROW_HEIGHT = 320;
 const MAX_MEASURE_ITEMS = 24;
 const SAME_ROW_TOLERANCE = 1;
+
+const useIsomorphicLayoutEffect =
+  typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
 interface LayoutMetrics {
   columns: number;
   rowHeight: number;
   totalRows: number;
 }
-
-const getViewportScrollTop = () => {
-  if (typeof window === 'undefined') return 0;
-  return (
-    window.scrollY ||
-    window.pageYOffset ||
-    document.documentElement.scrollTop ||
-    document.body.scrollTop ||
-    0
-  );
-};
 
 const parsePixelValue = (value?: string) => {
   const parsed = Number.parseFloat(value ?? '');
@@ -50,12 +51,17 @@ export default function VirtualScrollableGrid({
   mobileColumns = 3,
   minItemWidth = 176,
   maxContentWidth = 1400,
+  initialTargetIndex = null,
+  initialTargetOffsetTop = null,
+  initialScrollTop = null,
 }: VirtualScrollableGridProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const measureGridRef = useRef<HTMLDivElement>(null);
   const childrenRef = useRef(children);
   const rafRef = useRef<number | null>(null);
   const needsMeasureRef = useRef(true);
+  const restoredInitialRef = useRef(false);
+  const pendingScrollTopRef = useRef<number | null>(null);
 
   childrenRef.current = children;
 
@@ -95,7 +101,9 @@ export default function VirtualScrollableGrid({
     const measureGrid = measureGridRef.current;
     const measureItems = measureGrid
       ? Array.from(
-          measureGrid.querySelectorAll<HTMLElement>('[data-virtual-measure-item]')
+          measureGrid.querySelectorAll<HTMLElement>(
+            '[data-virtual-measure-item]'
+          )
         )
       : [];
 
@@ -140,7 +148,10 @@ export default function VirtualScrollableGrid({
     };
   };
 
-  const computeRange = (nextLayout: LayoutMetrics) => {
+  const computeRangeAtScrollTop = (
+    nextLayout: LayoutMetrics,
+    targetScrollTop?: number
+  ) => {
     if (nextLayout.totalRows <= 0 || typeof window === 'undefined') {
       return { startRow: 0, endRow: 0 };
     }
@@ -153,17 +164,24 @@ export default function VirtualScrollableGrid({
       };
     }
 
-    const scrollTop = getViewportScrollTop();
-    const viewportBottom = scrollTop + window.innerHeight;
-    const containerTop = el.getBoundingClientRect().top + scrollTop;
+    const currentScrollTop = getPageScrollTop();
+    const containerTop = el.getBoundingClientRect().top + currentScrollTop;
+    const effectiveScrollTop =
+      targetScrollTop != null ? targetScrollTop : currentScrollTop;
+    const viewportBottom = effectiveScrollTop + window.innerHeight;
 
     const startRow =
-      Math.floor((scrollTop - containerTop) / nextLayout.rowHeight) - overscanRows;
+      Math.floor((effectiveScrollTop - containerTop) / nextLayout.rowHeight) -
+      overscanRows;
     const endRow =
       Math.ceil((viewportBottom - containerTop) / nextLayout.rowHeight) +
       overscanRows;
 
-    const clampedStart = clamp(startRow, 0, Math.max(0, nextLayout.totalRows - 1));
+    const clampedStart = clamp(
+      startRow,
+      0,
+      Math.max(0, nextLayout.totalRows - 1)
+    );
     const clampedEnd = clamp(
       endRow,
       clampedStart,
@@ -173,8 +191,8 @@ export default function VirtualScrollableGrid({
     return { startRow: clampedStart, endRow: clampedEnd };
   };
 
-  const syncRange = (nextLayout: LayoutMetrics) => {
-    const nextRange = computeRange(nextLayout);
+  const syncRange = (nextLayout: LayoutMetrics, targetScrollTop?: number) => {
+    const nextRange = computeRangeAtScrollTop(nextLayout, targetScrollTop);
     setRange((prev) => {
       if (
         prev.startRow === nextRange.startRow &&
@@ -187,7 +205,7 @@ export default function VirtualScrollableGrid({
     });
   };
 
-  const syncMeasuredLayout = () => {
+  const syncMeasuredLayout = (targetScrollTop?: number) => {
     const nextLayout = readLayout();
     layoutRef.current = nextLayout;
 
@@ -203,7 +221,7 @@ export default function VirtualScrollableGrid({
       return nextLayout;
     });
 
-    syncRange(nextLayout);
+    syncRange(nextLayout, targetScrollTop);
   };
 
   const scheduleUpdate = (measure = false) => {
@@ -226,9 +244,92 @@ export default function VirtualScrollableGrid({
     });
   };
 
-  useEffect(() => {
-    scheduleUpdate(true);
+  useIsomorphicLayoutEffect(() => {
+    if (typeof window === 'undefined') return;
 
+    const nextLayout = readLayout();
+    layoutRef.current = nextLayout;
+    needsMeasureRef.current = false;
+
+    const hasRestoreRequest =
+      !restoredInitialRef.current &&
+      childrenRef.current.length > 0 &&
+      (initialTargetIndex != null || initialScrollTop != null);
+
+    let resolvedTargetScrollTop: number | undefined;
+
+    if (hasRestoreRequest) {
+      restoredInitialRef.current = true;
+      const currentScrollTop = getPageScrollTop();
+      const containerTop =
+        (containerRef.current?.getBoundingClientRect().top ?? 0) +
+        currentScrollTop;
+
+      if (
+        initialTargetIndex != null &&
+        initialTargetIndex >= 0 &&
+        initialTargetIndex < childrenRef.current.length
+      ) {
+        const targetRow = Math.floor(
+          initialTargetIndex / Math.max(1, nextLayout.columns)
+        );
+        const desiredOffset = initialTargetOffsetTop ?? 108;
+        const rowScrollTop = Math.max(
+          0,
+          Math.round(
+            containerTop + targetRow * nextLayout.rowHeight - desiredOffset
+          )
+        );
+        if (
+          initialScrollTop != null &&
+          Math.abs(rowScrollTop - initialScrollTop) <=
+            nextLayout.rowHeight * 0.65
+        ) {
+          resolvedTargetScrollTop = Math.max(0, Math.round(initialScrollTop));
+        } else {
+          resolvedTargetScrollTop = rowScrollTop;
+        }
+      } else if (initialScrollTop != null) {
+        resolvedTargetScrollTop = Math.max(0, Math.round(initialScrollTop));
+      }
+
+      if (resolvedTargetScrollTop != null) {
+        pendingScrollTopRef.current = resolvedTargetScrollTop;
+      }
+    }
+
+    setLayout((prev) => {
+      if (
+        prev.columns === nextLayout.columns &&
+        prev.rowHeight === nextLayout.rowHeight &&
+        prev.totalRows === nextLayout.totalRows
+      ) {
+        return prev;
+      }
+      return nextLayout;
+    });
+
+    syncRange(nextLayout, resolvedTargetScrollTop);
+  }, [
+    children.length,
+    gridClassName,
+    overscanRows,
+    mobileColumns,
+    minItemWidth,
+    maxContentWidth,
+    initialTargetIndex,
+    initialTargetOffsetTop,
+    initialScrollTop,
+  ]);
+
+  useIsomorphicLayoutEffect(() => {
+    const target = pendingScrollTopRef.current;
+    if (target == null) return;
+    pendingScrollTopRef.current = null;
+    scrollPageTo(target);
+  }, [layout, range]);
+
+  useEffect(() => {
     const handleScroll = () => {
       scheduleUpdate();
     };
@@ -269,6 +370,7 @@ export default function VirtualScrollableGrid({
       resizeObserver?.disconnect();
       if (rafRef.current != null) window.cancelAnimationFrame(rafRef.current);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     children.length,
     gridClassName,
@@ -283,11 +385,17 @@ export default function VirtualScrollableGrid({
   const rowHeight = layout.rowHeight;
 
   const startIndex = range.startRow * columns;
-  const endIndexExclusive = Math.min(children.length, (range.endRow + 1) * columns);
+  const endIndexExclusive = Math.min(
+    children.length,
+    (range.endRow + 1) * columns
+  );
   const visibleChildren = children.slice(startIndex, endIndexExclusive);
 
   const topSpacerHeight = range.startRow * rowHeight;
-  const bottomSpacerHeight = Math.max(0, (totalRows - range.endRow - 1) * rowHeight);
+  const bottomSpacerHeight = Math.max(
+    0,
+    (totalRows - range.endRow - 1) * rowHeight
+  );
 
   return (
     <div ref={containerRef} className='relative w-full'>

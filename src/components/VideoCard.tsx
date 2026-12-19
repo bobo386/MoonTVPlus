@@ -111,7 +111,7 @@ export interface VideoCardProps {
     episodes?: string[];
     episodes_titles?: string[];
   };
-  onBeforeNavigate?: () => void;
+  onBeforeNavigate?: (options?: { inNewTab?: boolean }) => void;
   isDuanju?: boolean; // 短剧标识，用于播放页跳过"上次播放到"提示
 }
 
@@ -441,7 +441,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
         return;
       }
 
-      onBeforeNavigate?.();
+      onBeforeNavigate?.({ inNewTab: false });
 
       if (origin === 'live' && actualSource && actualId) {
         // 直播内容跳转到直播页面
@@ -538,7 +538,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
         return;
       }
 
-      onBeforeNavigate?.();
+      onBeforeNavigate?.({ inNewTab: true });
 
       if (origin === 'live' && actualSource && actualId) {
         // 直播内容跳转到直播页面
