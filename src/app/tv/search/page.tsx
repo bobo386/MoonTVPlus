@@ -2,9 +2,24 @@
 
 import { Film, Loader2, Search } from 'lucide-react';
 import { useRouter } from 'next/navigation';
-import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  FormEvent,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 
 import { addSearchHistory, getSearchHistory } from '@/lib/db.client';
+import {
+  clearTVSearchReturnSnapshot,
+  consumeTVSearchReturnSnapshot,
+  getPageScrollTop,
+  saveTVSearchReturnSnapshot,
+  scrollPageTo,
+  TVSearchReturnSnapshot,
+} from '@/lib/search-return-state';
 import {
   getTVSearchGroupKey,
   getTVSearchType,
@@ -54,6 +69,9 @@ function getTVDetailUrl(item: TVSearchDisplayItem, query: string) {
   return `/tv/detail?${params.toString()}`;
 }
 
+const useIsomorphicLayoutEffect =
+  typeof window === 'undefined' ? useEffect : useLayoutEffect;
+
 export default function TVSearchPage() {
   const [keyword, setKeyword] = useState('');
   const [history, setHistory] = useState<string[]>([]);
@@ -62,7 +80,20 @@ export default function TVSearchPage() {
   const [searched, setSearched] = useState('');
   const [error, setError] = useState('');
   const firstResultRef = useRef<HTMLButtonElement | null>(null);
+  const resultButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const pendingRestoreRef = useRef<TVSearchReturnSnapshot | null>(null);
   const router = useRouter();
+
+  useIsomorphicLayoutEffect(() => {
+    const snapshot = consumeTVSearchReturnSnapshot();
+    if (!snapshot) return;
+    pendingRestoreRef.current = snapshot;
+    setKeyword(snapshot.searched);
+    setSearched(snapshot.searched);
+    setResults(snapshot.results);
+    setError('');
+    setLoading(false);
+  }, []);
 
   useEffect(() => {
     getSearchHistory()
@@ -73,6 +104,9 @@ export default function TVSearchPage() {
   const runSearch = (value: string) => {
     const q = value.trim();
     if (!q) return;
+    clearTVSearchReturnSnapshot();
+    pendingRestoreRef.current = null;
+    scrollPageTo(0);
     setKeyword(q);
     setSearched(q);
     setLoading(true);
@@ -148,7 +182,33 @@ export default function TVSearchPage() {
 
   useEffect(() => {
     if (loading || error || displayResults.length === 0) return;
+    const restored = pendingRestoreRef.current;
+    pendingRestoreRef.current = null;
+
+    if (restored) {
+      scrollPageTo(restored.scrollTop);
+    }
+
     window.requestAnimationFrame(() => {
+      if (restored) {
+        const targetButton =
+          (restored.focusedItemKey
+            ? resultButtonRefs.current.get(restored.focusedItemKey)
+            : null) || firstResultRef.current;
+        scrollPageTo(restored.scrollTop);
+        targetButton?.focus({ preventScroll: true });
+        if (targetButton) {
+          const rect = targetButton.getBoundingClientRect();
+          if (rect.top < 88 || rect.bottom > window.innerHeight - 32) {
+            targetButton.scrollIntoView({
+              block: 'center',
+              inline: 'nearest',
+            });
+          }
+        }
+        return;
+      }
+
       firstResultRef.current?.focus({ preventScroll: true });
       firstResultRef.current?.scrollIntoView({
         block: 'center',
@@ -242,8 +302,27 @@ export default function TVSearchPage() {
                     key={item.key}
                     type='button'
                     aria-label={item.title}
-                    ref={index === 0 ? firstResultRef : undefined}
-                    onClick={() => router.push(getTVDetailUrl(item, searched))}
+                    ref={(el) => {
+                      if (index === 0) {
+                        firstResultRef.current = el;
+                      }
+                      if (el) {
+                        resultButtonRefs.current.set(item.key, el);
+                      } else {
+                        resultButtonRefs.current.delete(item.key);
+                      }
+                    }}
+                    onClick={() => {
+                      saveTVSearchReturnSnapshot({
+                        version: 1,
+                        searched,
+                        results,
+                        focusedItemKey: item.key,
+                        scrollTop: getPageScrollTop(),
+                        savedAt: Date.now(),
+                      });
+                      router.push(getTVDetailUrl(item, searched));
+                    }}
                     className='tv-focusable cursor-pointer rounded-2xl p-2 text-left outline-none hover:bg-[#232325] focus:bg-[#232325]'
                   >
                     <div className='aspect-[2/3] overflow-hidden rounded-lg bg-[#232325]'>

@@ -11,9 +11,23 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 
 import { PansouLink, PansouSearchResult } from '@/lib/pansou.client';
+import {
+  computeDesiredViewportOffset,
+  consumePansouReturnSnapshot,
+  getPageScrollTop,
+  PansouReturnSnapshot,
+  savePansouReturnSnapshot,
+  scrollPageTo,
+} from '@/lib/search-return-state';
 
 import OpenListSourceSelect from '@/components/OpenListSourceSelect';
 import Toast, { ToastProps } from '@/components/Toast';
@@ -165,6 +179,9 @@ const CHECK_STATUS_TEXT: Record<CheckItemStatus, string> = {
   rate_limited: '受限',
 };
 
+const useIsomorphicLayoutEffect =
+  typeof window === 'undefined' ? useEffect : useLayoutEffect;
+
 export default function PansouSearch({
   keyword,
   triggerSearch,
@@ -202,6 +219,52 @@ export default function PansouSearch({
   const [magnetHealthCheckingIds, setMagnetHealthCheckingIds] = useState<
     Record<string, true>
   >({});
+  const linkItemNodesRef = useRef<Map<string, HTMLElement>>(new Map());
+  const pendingRestoreRef = useRef<PansouReturnSnapshot | null>(null);
+  const [highlightedLinkUrl, setHighlightedLinkUrl] = useState<string | null>(
+    null
+  );
+
+  useEffect(() => {
+    if (!highlightedLinkUrl) return;
+    const timer = window.setTimeout(() => {
+      setHighlightedLinkUrl(null);
+    }, 2400);
+    return () => window.clearTimeout(timer);
+  }, [highlightedLinkUrl]);
+
+  useIsomorphicLayoutEffect(() => {
+    const snapshot = pendingRestoreRef.current;
+    if (!snapshot || !results) return;
+
+    const applyPosition = () => {
+      if (typeof window === 'undefined') return;
+      const desiredOffset = computeDesiredViewportOffset(
+        snapshot.focusedOffsetTop,
+        window.innerHeight,
+        window.innerWidth
+      );
+      const targetNode = snapshot.focusedLinkUrl
+        ? linkItemNodesRef.current.get(snapshot.focusedLinkUrl)
+        : null;
+      if (targetNode) {
+        const rect = targetNode.getBoundingClientRect();
+        if (rect.height > 0) {
+          scrollPageTo(getPageScrollTop() + rect.top - desiredOffset);
+          return;
+        }
+      }
+      scrollPageTo(snapshot.scrollTop);
+    };
+
+    scrollPageTo(snapshot.scrollTop);
+    applyPosition();
+    const rafId = window.requestAnimationFrame(() => {
+      applyPosition();
+      pendingRestoreRef.current = null;
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [results, selectedType]);
 
   useEffect(() => {
     setCooldownRemainingMs(0);
@@ -288,6 +351,20 @@ export default function PansouSearch({
   const searchPansou = useCallback(async () => {
     const currentKeyword = keyword.trim();
     if (!currentKeyword) {
+      return;
+    }
+
+    const restored = consumePansouReturnSnapshot({
+      keyword: currentKeyword,
+      cloudTypes,
+    });
+    if (restored) {
+      pendingRestoreRef.current = restored;
+      setError(null);
+      setLoading(false);
+      setSelectedType(restored.selectedType || 'all');
+      setResults(restored.results);
+      setHighlightedLinkUrl(restored.focusedLinkUrl);
       return;
     }
 
@@ -559,6 +636,23 @@ export default function PansouSearch({
       const data = await response.json();
       if (!response.ok) {
         throw new Error(data.error || '播放失败');
+      }
+
+      if (results) {
+        const targetNode = linkItemNodesRef.current.get(link.url);
+        savePansouReturnSnapshot({
+          version: 1,
+          keyword: keyword.trim(),
+          cloudTypesKey: cloudTypes.slice().sort().join(','),
+          results,
+          selectedType,
+          scrollTop: getPageScrollTop(),
+          focusedLinkUrl: link.url,
+          focusedOffsetTop: targetNode
+            ? targetNode.getBoundingClientRect().top
+            : null,
+          savedAt: Date.now(),
+        });
       }
 
       router.push(
@@ -908,7 +1002,18 @@ export default function PansouSearch({
                 {sortedLinks.map((link: PansouLink, index: number) => (
                   <div
                     key={`${cloudType}-${index}`}
-                    className='p-4 rounded-lg bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 hover:border-green-400 dark:hover:border-green-600 transition-colors'
+                    ref={(el) => {
+                      if (el) {
+                        linkItemNodesRef.current.set(link.url, el);
+                      } else {
+                        linkItemNodesRef.current.delete(link.url);
+                      }
+                    }}
+                    className={`p-4 rounded-lg bg-gray-50 dark:bg-gray-800 border hover:border-green-400 dark:hover:border-green-600 transition-all ${
+                      highlightedLinkUrl === link.url
+                        ? 'border-green-500 ring-2 ring-green-500/80 ring-offset-2 dark:border-green-400 dark:ring-green-400/80 dark:ring-offset-gray-950'
+                        : 'border-gray-200 dark:border-gray-700'
+                    }`}
                   >
                     {/* 资源标题 */}
                     {link.note && (
