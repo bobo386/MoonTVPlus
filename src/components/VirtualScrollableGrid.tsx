@@ -44,18 +44,37 @@ const parsePixelValue = (value?: string) => {
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
-function sanitizeMeasureChild(child: React.ReactNode): React.ReactNode {
-  if (!React.isValidElement(child)) {
-    return child;
+function sanitizeMeasureChild(node: React.ReactNode): React.ReactNode {
+  if (Array.isArray(node)) {
+    return node.map((item) => sanitizeMeasureChild(item));
   }
-  return React.cloneElement(
-    child as React.ReactElement<Record<string, unknown>>,
-    {
-      ref: undefined,
-      'data-search-item-key': undefined,
-      'data-testid': undefined,
-    }
-  );
+  if (!React.isValidElement(node)) {
+    return node;
+  }
+  const element = node as React.ReactElement<Record<string, unknown>>;
+  const hasChildren =
+    element.props != null &&
+    Object.prototype.hasOwnProperty.call(element.props, 'children');
+  const sanitizedChildren = hasChildren
+    ? sanitizeMeasureChild(element.props.children as React.ReactNode)
+    : undefined;
+
+  if (element.type === React.Fragment) {
+    return hasChildren
+      ? React.cloneElement(element, undefined, sanitizedChildren)
+      : element;
+  }
+
+  // React.cloneElement ignores `ref: undefined` and preserves the original ref;
+  // pass `ref: null` explicitly so hidden measure nodes never attach refs.
+  const overrideProps: Record<string, unknown> = {
+    ref: null,
+    'data-search-item-key': undefined,
+    'data-testid': undefined,
+  };
+  return hasChildren
+    ? React.cloneElement(element, overrideProps, sanitizedChildren)
+    : React.cloneElement(element, overrideProps);
 }
 
 export default function VirtualScrollableGrid({
@@ -388,7 +407,18 @@ export default function VirtualScrollableGrid({
   }, [layout, range]);
 
   useEffect(() => {
-    const handleScroll = () => {
+    const handleScroll = (event: Event) => {
+      const target = event.target;
+      if (
+        target &&
+        target !== document &&
+        target !== window &&
+        target !== document.body &&
+        target !== document.documentElement &&
+        target !== document.scrollingElement
+      ) {
+        return;
+      }
       scheduleUpdate();
     };
 

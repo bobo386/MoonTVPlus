@@ -37,6 +37,7 @@ import {
 } from '@/lib/db.client';
 import { SearchResult } from '@/lib/types';
 import {
+  buildSearchCacheKey,
   clearPansouReturnSnapshot,
   clearSearchReturnSnapshot,
   computeDesiredViewportOffset,
@@ -171,6 +172,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     rawQuery?: string;
     privateLibraryOnly: boolean;
   } | null>(null);
+  const snapshotRestoredSettingsRef = useRef(false);
   const [idbHydrationPending, setIdbHydrationPending] = useState(false);
   const [highlightedItemKey, setHighlightedItemKey] = useState<string | null>(
     null
@@ -184,10 +186,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
         }
         itemNodesRef.current.set(key, node);
       } else {
-        const existing = itemNodesRef.current.get(key);
-        if (existing && !existing.isConnected) {
-          itemNodesRef.current.delete(key);
-        }
+        itemNodesRef.current.delete(key);
       }
     },
     []
@@ -197,14 +196,11 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
   const getCacheKey = (
     query: string,
     privateOnlyOverride: boolean = privateLibraryOnly
-  ) => {
-    const suffixParts = [
-      isSpecialSourceContext() ? 'special' : '',
-      privateOnlyOverride ? 'private' : '',
-    ].filter(Boolean);
-    const suffix = suffixParts.length > 0 ? `_${suffixParts.join('_')}` : '';
-    return `search_cache_${query.trim()}${suffix}`;
-  };
+  ) =>
+    buildSearchCacheKey(query, {
+      isSpecial: isSpecialSourceContext(),
+      privateLibraryOnly: privateOnlyOverride,
+    });
 
   // 从 sessionStorage 获取完整缓存的搜索结果（partial 只给播放页快速启动使用）
   const getCachedResults = (
@@ -1206,6 +1202,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
   // 从播放页返回时：在绘制前同步恢复搜索结果与筛选状态，避免闪现首行或重新流式请求
   useIsomorphicLayoutEffect(() => {
     if (!submittedSearchQuery) {
+      setIdbHydrationPending(false);
       clearSearchReturnSnapshot();
       return;
     }
@@ -1218,7 +1215,10 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
       },
       { allowRemountGrace: true }
     );
-    if (!snapshot) return;
+    if (!snapshot) {
+      setIdbHydrationPending(false);
+      return;
+    }
 
     const effectivePrivateOnly = isSpecialEntry
       ? false
@@ -1232,6 +1232,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
       cachedComplete
     );
 
+    snapshotRestoredSettingsRef.current = true;
     pendingScrollRestoreRef.current = snapshot;
     currentQueryRef.current = snapshot.query;
 
@@ -1253,6 +1254,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
         rawQuery: snapshot.rawQuery,
         privateLibraryOnly: effectivePrivateOnly,
       };
+      setIdbHydrationPending(false);
       setSearchResults(mergedResults);
       setIsLoading(false);
       setIsFromCache(true);
@@ -1265,11 +1267,14 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     let cancelled = false;
     setIdbHydrationPending(true);
     setIsLoading(true);
-    void consumeSearchReturnSnapshotFromIndexedDB({
-      searchBase,
-      query: submittedSearchQuery,
-      activeTab: resolvedUrlTab,
-    })
+    void consumeSearchReturnSnapshotFromIndexedDB(
+      {
+        searchBase,
+        query: submittedSearchQuery,
+        activeTab: resolvedUrlTab,
+      },
+      { allowRemountGrace: true }
+    )
       .then((idbSnapshot) => {
         if (cancelled) return;
         const hydrated = idbSnapshot
@@ -1287,6 +1292,8 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
           setIsFromCache(true);
           setTotalSources(idbSnapshot.totalSources || 1);
           setCompletedSources(idbSnapshot.completedSources || 1);
+        } else {
+          setIsLoading(false);
         }
       })
       .finally(() => {
@@ -1297,6 +1304,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
 
     return () => {
       cancelled = true;
+      setIdbHydrationPending(false);
     };
   }, [searchBase, submittedSearchQuery, resolvedUrlTab]);
 
@@ -1314,14 +1322,29 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     const snapshot = pendingScrollRestoreRef.current;
     if (!snapshot || !showResults || searchResults.length === 0) return;
 
+    let prevScrollRestoration: History['scrollRestoration'] | null = null;
     if (
       typeof window !== 'undefined' &&
       'scrollRestoration' in window.history
     ) {
       try {
+        prevScrollRestoration = window.history.scrollRestoration;
         window.history.scrollRestoration = 'manual';
       } catch {}
     }
+
+    const restoreHistoryScrollRestoration = () => {
+      if (
+        prevScrollRestoration != null &&
+        typeof window !== 'undefined' &&
+        'scrollRestoration' in window.history
+      ) {
+        try {
+          window.history.scrollRestoration = prevScrollRestoration;
+        } catch {}
+        prevScrollRestoration = null;
+      }
+    };
 
     let userInteracted = false;
     let raf1: number | null = null;
@@ -1331,6 +1354,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     const markUserInteraction = () => {
       userInteracted = true;
       pendingScrollRestoreRef.current = null;
+      restoreHistoryScrollRestoration();
     };
 
     const applyRestorePosition = (): boolean => {
@@ -1390,12 +1414,14 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
           const matchedCard = applyRestorePosition();
           if (delayMs === 360 && (!isLoading || matchedCard)) {
             pendingScrollRestoreRef.current = null;
+            restoreHistoryScrollRestoration();
           }
         }, delayMs)
       );
     }
 
     return () => {
+      restoreHistoryScrollRestoration();
       window.removeEventListener('wheel', markUserInteraction);
       window.removeEventListener('touchstart', markUserInteraction);
       window.removeEventListener('touchmove', markUserInteraction);
@@ -1458,7 +1484,10 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
         setUseFluidSearch(defaultFluidSearch);
       }
 
-      if (!restoredSnapshotGuardRef.current) {
+      if (
+        !restoredSnapshotGuardRef.current &&
+        !snapshotRestoredSettingsRef.current
+      ) {
         // 读取精确搜索设置
         const savedExactSearch = localStorage.getItem('exactSearch');
         if (savedExactSearch !== null) {
@@ -1583,6 +1612,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     const isVideoSearchType = !typeParam || typeParam === 'video';
 
     if (!isVideoSearchType) {
+      restoredSnapshotGuardRef.current = null;
       if (eventSourceRef.current) {
         try {
           eventSourceRef.current.close();
@@ -1841,6 +1871,7 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
       // 保存到搜索历史 (事件监听会自动更新界面)
       addSearchHistory(query);
     } else {
+      restoredSnapshotGuardRef.current = null;
       setShowResults(false);
       setShowSuggestions(false);
     }
@@ -1943,6 +1974,8 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     clearPansouReturnSnapshot();
     pendingScrollRestoreRef.current = null;
     restoredSnapshotGuardRef.current = null;
+    snapshotRestoredSettingsRef.current = false;
+    setIdbHydrationPending(false);
     setHighlightedItemKey(null);
     scrollPageTo(0);
 
@@ -1990,6 +2023,8 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     clearPansouReturnSnapshot();
     pendingScrollRestoreRef.current = null;
     restoredSnapshotGuardRef.current = null;
+    snapshotRestoredSettingsRef.current = false;
+    setIdbHydrationPending(false);
     setHighlightedItemKey(null);
     scrollPageTo(0);
 
@@ -2157,6 +2192,9 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
     clearSearchReturnSnapshot();
     clearPansouReturnSnapshot();
     pendingScrollRestoreRef.current = null;
+    restoredSnapshotGuardRef.current = null;
+    snapshotRestoredSettingsRef.current = false;
+    setIdbHydrationPending(false);
     setHighlightedItemKey(null);
     setActiveTab(newTab);
 
@@ -2220,6 +2258,8 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
                   clearPansouReturnSnapshot();
                   pendingScrollRestoreRef.current = null;
                   restoredSnapshotGuardRef.current = null;
+                  snapshotRestoredSettingsRef.current = false;
+                  setIdbHydrationPending(false);
                   setHighlightedItemKey(null);
                   scrollPageTo(0);
                   setSearchQuery(trimmed);
@@ -2514,6 +2554,8 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
                             clearSearchReturnSnapshot();
                             pendingScrollRestoreRef.current = null;
                             restoredSnapshotGuardRef.current = null;
+                            snapshotRestoredSettingsRef.current = false;
+                            setIdbHydrationPending(false);
                             setHighlightedItemKey(null);
                             setForceRefresh(true);
                           }}
@@ -2971,6 +3013,8 @@ export function SearchPageClient({ searchBase = '/search' }: { searchBase?: stri
                         clearPansouReturnSnapshot();
                         pendingScrollRestoreRef.current = null;
                         restoredSnapshotGuardRef.current = null;
+                        snapshotRestoredSettingsRef.current = false;
+                        setIdbHydrationPending(false);
                         setHighlightedItemKey(null);
                         scrollPageTo(0);
                         setSearchQuery(item);

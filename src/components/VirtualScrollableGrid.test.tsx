@@ -44,19 +44,34 @@ describe('VirtualScrollableGrid restoration', () => {
     expect(document.body.scrollTop).toBeGreaterThan(0);
   });
 
-  it('does not duplicate data-search-item-key, data-testid, or refs in hidden measureGrid', () => {
+  it('does not attach outer or nested refs, data-search-item-key, or data-testid in hidden measureGrid', () => {
     const registeredNodes = new Map<string, HTMLElement>();
-    const items = Array.from({ length: 60 }, (_, index) => (
+    const nestedNodes = new Map<string, HTMLElement>();
+    const refAttachCounts = new Map<string, number>();
+
+    const items = Array.from({ length: 120 }, (_, index) => (
       <div
         key={`card-${index}`}
         ref={(el) => {
-          if (el) registeredNodes.set(`key-${index}`, el);
+          if (el) {
+            registeredNodes.set(`key-${index}`, el);
+            refAttachCounts.set(
+              `key-${index}`,
+              (refAttachCounts.get(`key-${index}`) || 0) + 1
+            );
+          }
         }}
         data-search-item-key={`key-${index}`}
         data-testid={`card-${index}`}
         style={{ pointerEvents: 'auto' }}
       >
-        Card {index}
+        <span
+          ref={(el) => {
+            if (el) nestedNodes.set(`nested-${index}`, el);
+          }}
+        >
+          Card {index}
+        </span>
       </div>
     ));
 
@@ -65,28 +80,80 @@ describe('VirtualScrollableGrid restoration', () => {
         gridClassName='grid grid-cols-6'
         minItemWidth={180}
         maxContentWidth={1200}
-        initialTargetIndex={16}
+        initialTargetIndex={60}
         initialTargetOffsetTop={120}
-        initialScrollTop={640}
+        initialScrollTop={3200}
       >
         {items}
       </VirtualScrollableGrid>
     );
 
-    expect(getAllByTestId('card-16')).toHaveLength(1);
+    // Item 0 is rendered in measureGrid (first 24 items) but NOT in visible slice:
+    // neither outer nor nested refs should ever fire for it.
+    expect(registeredNodes.get('key-0')).toBeUndefined();
+    expect(nestedNodes.get('nested-0')).toBeUndefined();
+    expect(refAttachCounts.get('key-0')).toBeUndefined();
     expect(
-      container.querySelectorAll('[data-search-item-key="key-16"]')
-    ).toHaveLength(1);
+      container.querySelectorAll('[data-search-item-key="key-0"]')
+    ).toHaveLength(0);
 
-    const registered = registeredNodes.get('key-16');
-    expect(registered).toBeDefined();
-    expect(registered?.closest('[data-virtual-measure-item]')).toBeNull();
+    // Visible target item should mount once with both outer & nested refs attached
+    expect(getAllByTestId('card-60')).toHaveLength(1);
+    expect(
+      container.querySelectorAll('[data-search-item-key="key-60"]')
+    ).toHaveLength(1);
+    expect(refAttachCounts.get('key-60')).toBe(1);
+    expect(
+      registeredNodes.get('key-60')?.closest('[data-virtual-measure-item]')
+    ).toBeNull();
+    expect(nestedNodes.get('nested-60')).toBeDefined();
 
     const measureWrapper = container
       .querySelector('[data-virtual-measure-item]')
       ?.closest('[aria-hidden="true"]') as HTMLElement | null;
     expect(measureWrapper?.style.visibility).toBe('hidden');
     expect(measureWrapper?.style.pointerEvents).toBe('none');
+  });
+
+  it('ignores non-document descendant scroll events captured on document', () => {
+    const rafSpy = jest
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation(() => 1);
+
+    const items = Array.from({ length: 180 }, (_, index) => (
+      <div key={`card-${index}`} data-testid={`card-${index}`}>
+        Card {index}
+      </div>
+    ));
+
+    const { getByTestId } = render(
+      <div>
+        <div data-testid='unrelated-scroller' />
+        <VirtualScrollableGrid
+          gridClassName='grid grid-cols-6'
+          minItemWidth={180}
+          maxContentWidth={1200}
+        >
+          {items}
+        </VirtualScrollableGrid>
+      </div>
+    );
+
+    rafSpy.mockClear();
+
+    act(() => {
+      getByTestId('unrelated-scroller').dispatchEvent(
+        new Event('scroll', { bubbles: false })
+      );
+    });
+    expect(rafSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      document.body.dispatchEvent(new Event('scroll', { bubbles: false }));
+    });
+    expect(rafSpy).toHaveBeenCalledTimes(1);
+
+    jest.restoreAllMocks();
   });
 
   it('updates virtual slice when non-bubbling scroll event fires on document.body (WebKit)', () => {

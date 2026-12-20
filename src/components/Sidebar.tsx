@@ -5,7 +5,7 @@
 import { Blend, Cat, Clover, Container, Film, Globe, Home, Menu, Search, Star, Tv, TvMinimalPlay, Users } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import React, {
+import {
   createContext,
   useCallback,
   useContext,
@@ -14,7 +14,7 @@ import React, {
   useState,
 } from 'react';
 
-import { getPendingSearchReturnUrl } from '@/lib/search-return-state';
+import { handlePlaybackSearchNavClick } from '@/lib/search-return-state';
 import { SPECIAL_SOURCE_PATH } from '@/lib/special-source.client';
 
 import { useSite } from './SiteProvider';
@@ -306,23 +306,11 @@ const Sidebar = ({ onToggle, activePath = '/' }: SidebarProps) => {
               </Link>
               <Link
                 href={searchHref}
-                onClick={(e: React.MouseEvent<HTMLAnchorElement>) => {
-                  if (
-                    e.metaKey ||
-                    e.ctrlKey ||
-                    e.shiftKey ||
-                    e.altKey ||
-                    e.button !== 0 ||
-                    (pathname !== '/play' && pathname !== '/duanju/play')
-                  ) {
-                    return;
-                  }
-                  const pendingUrl = getPendingSearchReturnUrl();
-                  if (pendingUrl) {
-                    e.preventDefault();
-                    router.push(pendingUrl);
-                  }
-                }}
+                onClick={(e) =>
+                  handlePlaybackSearchNavClick(e, pathname, (href) =>
+                    router.push(href)
+                  )
+                }
                 data-active={active === searchHref}
                 className={`group flex items-center rounded-lg px-2 py-2 pl-4 text-gray-700 hover:bg-gray-100/30 hover:text-green-600 data-[active=true]:bg-green-500/20 data-[active=true]:text-green-700 font-medium transition-colors duration-200 min-h-[40px] dark:text-gray-300 dark:hover:text-green-400 dark:data-[active=true]:bg-green-500/10 dark:data-[active=true]:text-green-400 ${isCollapsed ? 'w-full max-w-none mx-0' : 'mx-0'
                   } gap-3 justify-start`}

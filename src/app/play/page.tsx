@@ -512,6 +512,7 @@ function PlayPageClient() {
   }, []);
 
   const isMountedRef = useRef(true);
+  const sourceSwitchRequestIdRef = useRef(0);
   const replacePlayUrlState = useCallback((mutateUrl: (url: URL) => void) => {
     if (
       typeof window === 'undefined' ||
@@ -960,15 +961,27 @@ function PlayPageClient() {
     return `${window.location.origin}${url.startsWith('/') ? '' : '/'}${url}`;
   };
 
-  // 搜索所需信息
+  // 搜索所需信息（注意：stitle 是搜索关键词，同一搜索词下的不同影片共用同一个 stitle，
+  // 不能作为本地单集进度键，否则返回搜索换新影片时会串到上一部影片的播放时间点）
   const [searchTitle] = useState(searchParams.get('stitle') || '');
   const [searchType] = useState(searchParams.get('stype') || '');
   const [initialEpisodeProgressTitle] = useState(
-    searchTitle || searchParams.get('title') || ''
+    searchParams.get('title') || ''
   );
   const [initialEpisodeProgressYear] = useState(
     searchParams.get('year') || ''
   );
+  const pickEpisodeProgressYear = (
+    ...years: Array<string | undefined>
+  ): string => {
+    for (const year of years) {
+      const trimmed = year?.trim();
+      if (trimmed && trimmed.toLowerCase() !== 'unknown') {
+        return trimmed;
+      }
+    }
+    return '';
+  };
 
   // 全局开关或「本剧集被禁用」任一命中即禁用集数标题获取；
   // 矫正配置按标题（与传给 EpisodeSelector 的 videoTitle 一致）读取，随标题变化与矫正事件同步
@@ -987,19 +1000,31 @@ function PlayPageClient() {
       buildEpisodeProgressContentKey({
         doubanId: videoDoubanId || detail?.douban_id,
         tmdbId: detail?.tmdb_id,
-        title: initialEpisodeProgressTitle,
-        year: initialEpisodeProgressYear,
+        title: detail?.title || videoTitle || initialEpisodeProgressTitle,
+        year: pickEpisodeProgressYear(
+          detail?.year,
+          videoYear,
+          initialEpisodeProgressYear
+        ),
         searchType,
       }),
     [
       detail?.douban_id,
+      detail?.title,
       detail?.tmdb_id,
+      detail?.year,
       initialEpisodeProgressTitle,
       initialEpisodeProgressYear,
       searchType,
       videoDoubanId,
+      videoTitle,
+      videoYear,
     ]
   );
+  const episodeProgressContentKeyRef = useRef(episodeProgressContentKey);
+  useEffect(() => {
+    episodeProgressContentKeyRef.current = episodeProgressContentKey;
+  }, [episodeProgressContentKey]);
 
   // 是否需要优选
   const [needPrefer, setNeedPrefer] = useState(
@@ -5941,10 +5966,12 @@ function PlayPageClient() {
         const response = await fetch(
           appendSpecialSourceParam(`/api/search?q=${encodeURIComponent(query.trim())}`)
         );
+        if (!isMountedRef.current) return [];
         if (!response.ok) {
           throw new Error('搜索失败');
         }
         const data = await response.json();
+        if (!isMountedRef.current) return [];
         const allResults = (data.results || []) as SearchResult[];
 
         writeCompleteSearchCache(query, allResults);
@@ -5955,6 +5982,7 @@ function PlayPageClient() {
         setSearchedSources(applyCorrectionsToSources(results));
         return results;
       } catch (err) {
+        if (!isMountedRef.current) return [];
         setSourceSearchError(err instanceof Error ? err.message : '搜索失败');
         // 已经有源列表就保留它（重搜失败时也是）：静默失败，面板上给一行重试提示
         if (fallbackCachedResults.length > 0) {
@@ -5963,7 +5991,9 @@ function PlayPageClient() {
         setAvailableSources((prev) => (prev.length > 0 ? prev : []));
         return [];
       } finally {
-        setSourceSearchLoading(false);
+        if (isMountedRef.current) {
+          setSourceSearchLoading(false);
+        }
       }
     };
 
@@ -5981,6 +6011,7 @@ function PlayPageClient() {
     };
 
     let initCancelled = false;
+    let readyTimerId: ReturnType<typeof setTimeout> | null = null;
     const shouldAbortInit = () =>
       initCancelled ||
       !isMountedRef.current ||
@@ -6049,8 +6080,10 @@ function PlayPageClient() {
 
         setLoadingStage('ready');
         setLoadingMessage('✨ 准备就绪，即将开始播放...');
-        setTimeout(() => {
-          setLoading(false);
+        readyTimerId = setTimeout(() => {
+          if (!shouldAbortInit()) {
+            setLoading(false);
+          }
         }, 500);
         return;
       }
@@ -6094,18 +6127,22 @@ function PlayPageClient() {
               searchTitle || videoTitle,
               currentSource === 'xiaoya' ? fileName : undefined
             );
+            if (shouldAbortInit()) return;
             if (currentSourceDetail.length > 0) {
               detailData = currentSourceDetail[0];
               sourcesInfo = currentSourceDetail;
             }
           } catch (err) {
+            if (shouldAbortInit()) return;
             console.error('获取当前源详情失败:', err);
           }
         }
 
+        if (shouldAbortInit()) return;
         // 异步获取其他源信息，不阻塞播放
         setBackgroundSourcesLoading(true);
         fetchSourcesData(searchTitle || videoTitle).then((sources) => {
+          if (shouldAbortInit()) return;
           // 合并当前源和搜索到的其他源。
           // 注意：命中缓存时 sourcesInfo 已经是完整源列表，直接拼接会和搜索结果重复，
           // 必须按 source+id 去重（当前源的详情保留在前，信息更全）。
@@ -6121,12 +6158,14 @@ function PlayPageClient() {
           );
           setBackgroundSourcesLoading(false);
         }).catch((err) => {
+          if (shouldAbortInit()) return;
           console.error('异步获取其他源失败:', err);
           setBackgroundSourcesLoading(false);
         });
       } else {
         // 没有source和id，正常搜索流程
         sourcesInfo = await fetchSourcesData(searchTitle || videoTitle);
+        if (shouldAbortInit()) return;
       }
 
       if (!detailData && sourcesInfo.length === 0) {
@@ -6151,6 +6190,7 @@ function PlayPageClient() {
             console.log('[Play] Fetching lazy detail for selected source...');
             // currentSource 已经是完整格式
             const detailSources = await fetchSourceDetail(currentSource, currentId, searchTitle || videoTitle);
+            if (shouldAbortInit()) return;
             if (detailSources.length > 0) {
               detailData = detailSources[0];
             }
@@ -6197,6 +6237,7 @@ function PlayPageClient() {
 
         if (sourcesToTest.length > 0) {
           detailData = await preferBestSource(sourcesToTest);
+          if (shouldAbortInit()) return;
         } else if (excludedSources.length > 0) {
           // 如果只有懒加载详情的源，直接使用第一个
           detailData = excludedSources[0];
@@ -6215,6 +6256,7 @@ function PlayPageClient() {
       ) {
         console.log('[Play] Fetching lazy detail after source selection...');
         const detailSources = await fetchSourceDetail(detailData.source, detailData.id, detailData.title || videoTitleRef.current);
+        if (shouldAbortInit()) return;
         if (detailSources.length > 0) {
           detailData = detailSources[0];
         }
@@ -6241,6 +6283,7 @@ function PlayPageClient() {
           }
         }
       );
+      if (shouldAbortInit()) return;
 
       // 先恢复记录作为测速失败时的回退，再优选当前源全部线路，避免记录覆盖优选结果。
       const preferCurrentLines =
@@ -6265,6 +6308,7 @@ function PlayPageClient() {
         setLoadingStage('preferring');
         setLoadingMessage('⚡ 正在优选当前源的播放线路...');
         detailData = await preferBestSource([detailData], 'current-source-lines');
+        if (shouldAbortInit()) return;
       }
 
       setNeedPrefer(false);
@@ -6340,11 +6384,18 @@ function PlayPageClient() {
         const detailEpisodeProgressContentKey = buildEpisodeProgressContentKey({
           doubanId: detailData.douban_id,
           tmdbId: detailData.tmdb_id,
-          title: initialEpisodeProgressTitle,
-          year: initialEpisodeProgressYear,
+          title:
+            detailData.title ||
+            videoTitleRef.current ||
+            initialEpisodeProgressTitle,
+          year: pickEpisodeProgressYear(
+            detailData.year,
+            initialEpisodeProgressYear
+          ),
           searchType,
         });
         const allRecords = await getAllPlayRecords();
+        if (shouldAbortInit()) return;
         const key = generateStorageKey(detailData.source, detailData.id);
         const record = allRecords[key];
 
@@ -6412,7 +6463,9 @@ function PlayPageClient() {
         console.error('读取播放记录失败:', err);
       }
 
+      if (shouldAbortInit()) return;
       await persistTVBoxPlaybackLine(detailData, currentEpisodeIndexRef.current);
+      if (shouldAbortInit()) return;
       if (isTVBoxBridgeSource(detailData.source)) {
         printLinePreferenceLog('播放线路已应用', {
           source: detailData.source,
@@ -6423,7 +6476,7 @@ function PlayPageClient() {
       }
 
       // 短暂延迟让用户看到完成状态
-      setTimeout(() => {
+      readyTimerId = setTimeout(() => {
         if (!shouldAbortInit()) {
           setLoading(false);
         }
@@ -6433,6 +6486,10 @@ function PlayPageClient() {
     initAll();
     return () => {
       initCancelled = true;
+      if (readyTimerId) {
+        clearTimeout(readyTimerId);
+        readyTimerId = null;
+      }
     };
   }, []);
 
@@ -6571,7 +6628,7 @@ function PlayPageClient() {
     }
 
     return loadLocalEpisodeProgress(
-      episodeProgressContentKey,
+      episodeProgressContentKeyRef.current,
       episodeIndex
     );
   };
@@ -6583,6 +6640,9 @@ function PlayPageClient() {
     newTitle: string,
     newLine?: string
   ) => {
+    const requestId = ++sourceSwitchRequestIdRef.current;
+    const isStaleSwitch = () =>
+      !isMountedRef.current || sourceSwitchRequestIdRef.current !== requestId;
     try {
       // 标记正在换源，防止 title 变化触发页面刷新
       isSourceChangingRef.current = true;
@@ -6628,6 +6688,7 @@ function PlayPageClient() {
           throw new Error('获取视频详情失败，请重试');
         }
       }
+      if (isStaleSwitch()) return;
 
       // 再次确认 newDetail 不为空（类型守卫）
       if (!newDetail) {
@@ -6672,8 +6733,16 @@ function PlayPageClient() {
       const newEpisodeProgressContentKey = buildEpisodeProgressContentKey({
         doubanId: newDetail.douban_id,
         tmdbId: newDetail.tmdb_id,
-        title: initialEpisodeProgressTitle,
-        year: initialEpisodeProgressYear,
+        title:
+          newDetail.title ||
+          newTitle ||
+          videoTitleRef.current ||
+          initialEpisodeProgressTitle,
+        year: pickEpisodeProgressYear(
+          newDetail.year,
+          videoYearRef.current,
+          initialEpisodeProgressYear
+        ),
         searchType,
       });
 
@@ -6706,10 +6775,10 @@ function PlayPageClient() {
             newEpisodeProgressContentKey,
             targetIndex
           );
+      if (isStaleSwitch()) return;
       resumeTimeRef.current = resumeTime;
 
       // 更新URL参数（不刷新页面）
-      if (!isMountedRef.current) return;
       const resolvedNewDetail = newDetail;
       replacePlayUrlState((newUrl) => {
         newUrl.searchParams.set('source', newSource);
@@ -6794,6 +6863,7 @@ function PlayPageClient() {
         }
       }
 
+      if (isStaleSwitch()) return;
       // newSource 已经是完整格式
       setCurrentSource(newSource);
       setCurrentId(newId);
@@ -6818,6 +6888,7 @@ function PlayPageClient() {
       );
       await persistTVBoxPlaybackLine(newDetail, targetIndex);
     } catch (err) {
+      if (isStaleSwitch()) return;
       // 换源失败只影响播放器；保留详情、URL 和换源面板，并重试失败的目标源。
       isSourceChangingRef.current = false;
       videoErrorRetryRef.current = () =>
@@ -6839,6 +6910,10 @@ function PlayPageClient() {
     line: string
   ) => {
     if (!isTVBoxBridgeSource(source)) return;
+
+    const requestId = ++sourceSwitchRequestIdRef.current;
+    const isStaleSwitch = () =>
+      !isMountedRef.current || sourceSwitchRequestIdRef.current !== requestId;
 
     videoErrorRetryRef.current = null;
     setVideoError(null);
@@ -6903,12 +6978,12 @@ function PlayPageClient() {
         targetIndex === currentEpisodeIndexRef.current && currentPlayTime > 1
           ? currentPlayTime
           : loadLocalEpisodeProgress(
-              episodeProgressContentKey,
+              episodeProgressContentKeyRef.current,
               targetIndex
             );
 
       // URL 带上网选线路，分享/刷新都从这条线路进
-      if (!isMountedRef.current) return;
+      if (isStaleSwitch()) return;
       replacePlayUrlState((newUrl) => {
         newUrl.searchParams.set('line', lineInfo.name);
       });
@@ -6941,6 +7016,7 @@ function PlayPageClient() {
         console.warn('[Play] 保存线路到播放记录失败:', err);
       }
 
+      if (isStaleSwitch()) return;
       // 同一集号换线路不必切集：清掉「切集中」标记，让进度走续播而不是切集恢复
       suppressPlayRecordJumpOnNextEpisodeChangeRef.current = false;
 
@@ -6965,6 +7041,7 @@ function PlayPageClient() {
         )
       );
     } catch (err) {
+      if (isStaleSwitch()) return;
       console.error('切换线路失败:', err);
       videoErrorRetryRef.current = () => handleLineChange(source, id, line);
       setIsVideoLoading(false);
@@ -6996,7 +7073,7 @@ function PlayPageClient() {
 
     try {
       saveLocalEpisodeProgress(
-        episodeProgressContentKey,
+        episodeProgressContentKeyRef.current,
         currentEpisodeIndexRef.current,
         currentTime,
         duration
@@ -7015,7 +7092,7 @@ function PlayPageClient() {
     // 切集路径只读取本地单集进度，避免阻塞式读取全局播放记录/远端数据库。
     // 首次进入页面的全局播放记录恢复逻辑保持不变。
     resumeTimeRef.current = loadLocalEpisodeProgress(
-      episodeProgressContentKey,
+      episodeProgressContentKeyRef.current,
       targetEpisodeIndex
     );
   };
@@ -7895,7 +7972,7 @@ function PlayPageClient() {
 
     try {
       saveLocalEpisodeProgress(
-        episodeProgressContentKey,
+        episodeProgressContentKeyRef.current,
         currentEpisodeIndexRef.current,
         currentTime,
         duration

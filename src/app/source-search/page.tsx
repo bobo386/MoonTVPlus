@@ -52,6 +52,7 @@ interface SourceSearchSnapshot {
   searchKeyword: string;
   searchInputValue: string;
   scrollTop: number;
+  savedAt?: number;
 }
 
 // 实际滚动容器是 document.body，这里同时兼容 documentElement
@@ -220,7 +221,11 @@ function SourceSearchPageClient() {
     try {
       sessionStorage.setItem(
         snapshotStorageKey,
-        JSON.stringify({ ...snapshot, scrollTop: getPageScrollTop() })
+        JSON.stringify({
+          ...snapshot,
+          scrollTop: getPageScrollTop(),
+          savedAt: Date.now(),
+        })
       );
     } catch {
       // 忽略 sessionStorage 写入失败（如超出配额）

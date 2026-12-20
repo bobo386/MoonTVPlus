@@ -11,6 +11,7 @@ const SOURCE_SEARCH_SNAPSHOT_KEYS = [
 ];
 
 const SEARCH_CACHE_KEY_PREFIX = 'search_cache_';
+const SPECIAL_SOURCE_BASE = '/under';
 const SNAPSHOT_TTL_MS = 30 * 60 * 1000;
 const REMOUNT_GRACE_MS = 1500;
 const MAX_COMPACT_DESC_LENGTH = 96;
@@ -19,6 +20,29 @@ const IDB_NAME = 'moontv_search_return_db';
 const IDB_VERSION = 1;
 const IDB_SNAPSHOT_STORE = 'snapshots';
 const IDB_LATEST_SEARCH_KEY = 'latest_search_snapshot';
+
+let idbOpQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueIdbOp<T>(op: () => Promise<T>): Promise<T> {
+  const next = idbOpQueue.then(op, op);
+  idbOpQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+export function buildSearchCacheKey(
+  query: string,
+  options?: { isSpecial?: boolean; privateLibraryOnly?: boolean }
+): string {
+  const suffixParts = [
+    options?.isSpecial ? 'special' : '',
+    options?.privateLibraryOnly ? 'private' : '',
+  ].filter(Boolean);
+  const suffix = suffixParts.length > 0 ? `_${suffixParts.join('_')}` : '';
+  return `${SEARCH_CACHE_KEY_PREFIX}${query.trim()}${suffix}`;
+}
 
 const MOBILE_BREAKPOINT_PX = 768;
 const MOBILE_MIN_TOP_OFFSET_PX = 64;
@@ -180,15 +204,19 @@ export function compactResultsForStorage(
   });
 }
 
-export function evictStaleSearchCaches(excludeKey?: string): number {
-  if (typeof window === 'undefined') return 0;
-  let removed = 0;
+function getEvictionCandidates(
+  excludeKeys: Set<string>
+): Array<{ key: string; updatedAt: number; size: number }> {
+  if (typeof window === 'undefined') return [];
+  const candidates: Array<{ key: string; updatedAt: number; size: number }> = [];
   try {
-    const candidates: Array<{ key: string; updatedAt: number; size: number }> =
-      [];
     for (let i = 0; i < sessionStorage.length; i += 1) {
       const key = sessionStorage.key(i);
-      if (!key || !key.startsWith(SEARCH_CACHE_KEY_PREFIX) || key === excludeKey) {
+      if (
+        !key ||
+        !key.startsWith(SEARCH_CACHE_KEY_PREFIX) ||
+        excludeKeys.has(key)
+      ) {
         continue;
       }
       const raw = sessionStorage.getItem(key) || '';
@@ -201,14 +229,28 @@ export function evictStaleSearchCaches(excludeKey?: string): number {
       }
       candidates.push({ key, updatedAt, size: raw.length });
     }
-
     candidates.sort((a, b) => a.updatedAt - b.updatedAt || b.size - a.size);
+  } catch {
+    // Ignore storage enumeration errors
+  }
+  return candidates;
+}
+
+export function evictStaleSearchCaches(excludeKey?: string): number {
+  if (typeof window === 'undefined') return 0;
+  let removed = 0;
+  const excludeKeys = new Set<string>();
+  if (excludeKey) {
+    excludeKeys.add(excludeKey);
+  }
+  try {
+    const candidates = getEvictionCandidates(excludeKeys);
     for (const entry of candidates) {
       sessionStorage.removeItem(entry.key);
       removed += 1;
     }
   } catch {
-    // Ignore storage enumeration errors
+    // Ignore storage removal errors
   }
   return removed;
 }
@@ -216,29 +258,38 @@ export function evictStaleSearchCaches(excludeKey?: string): number {
 export function setSessionStorageWithCacheEviction(
   key: string,
   value: string,
-  preserveCacheKey?: string
+  preserveCacheKey?: string,
+  options?: { allowEvictPreserveKey?: boolean }
 ): boolean {
   if (typeof window === 'undefined') return false;
   try {
     sessionStorage.setItem(key, value);
     return true;
   } catch {
-    evictStaleSearchCaches(preserveCacheKey);
-    try {
-      sessionStorage.setItem(key, value);
-      return true;
-    } catch {
-      if (preserveCacheKey) {
-        try {
-          sessionStorage.removeItem(preserveCacheKey);
-          sessionStorage.setItem(key, value);
-          return true;
-        } catch {
-          return false;
-        }
-      }
-      return false;
+    const excludeKeys = new Set<string>([key]);
+    if (preserveCacheKey) {
+      excludeKeys.add(preserveCacheKey);
     }
+    const candidates = getEvictionCandidates(excludeKeys);
+    for (const entry of candidates) {
+      try {
+        sessionStorage.removeItem(entry.key);
+        sessionStorage.setItem(key, value);
+        return true;
+      } catch {
+        // Continue evicting older/larger cache entries incrementally
+      }
+    }
+    if (preserveCacheKey && options?.allowEvictPreserveKey !== false) {
+      try {
+        sessionStorage.removeItem(preserveCacheKey);
+        sessionStorage.setItem(key, value);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 }
 
@@ -247,6 +298,15 @@ function openSnapshotIndexedDB(): Promise<IDBDatabase | null> {
     return Promise.resolve(null);
   }
   return new Promise((resolve) => {
+    let settled = false;
+    const done = (db: IDBDatabase | null) => {
+      if (settled) {
+        db?.close();
+        return;
+      }
+      settled = true;
+      resolve(db);
+    };
     try {
       const req = indexedDB.open(IDB_NAME, IDB_VERSION);
       req.onupgradeneeded = () => {
@@ -255,107 +315,152 @@ function openSnapshotIndexedDB(): Promise<IDBDatabase | null> {
           db.createObjectStore(IDB_SNAPSHOT_STORE);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
+      req.onsuccess = () => done(req.result);
+      req.onerror = () => done(null);
+      req.onblocked = () => done(null);
     } catch {
-      resolve(null);
+      done(null);
     }
   });
 }
 
-async function writeSnapshotToIndexedDB(
+function writeSnapshotToIndexedDB(
   snapshot: SearchReturnSnapshot
 ): Promise<void> {
-  const db = await openSnapshotIndexedDB();
-  if (!db) return;
-  await new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(IDB_SNAPSHOT_STORE, 'readwrite');
-      tx.objectStore(IDB_SNAPSHOT_STORE).put(snapshot, IDB_LATEST_SEARCH_KEY);
-      tx.oncomplete = () => {
-        db.close();
+  return enqueueIdbOp(async () => {
+    const db = await openSnapshotIndexedDB();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors
+        }
         resolve();
       };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-      tx.onabort = () => {
-        db.close();
-        resolve();
-      };
-    } catch {
-      db.close();
-      resolve();
-    }
+      try {
+        const tx = db.transaction(IDB_SNAPSHOT_STORE, 'readwrite');
+        tx.objectStore(IDB_SNAPSHOT_STORE).put(snapshot, IDB_LATEST_SEARCH_KEY);
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
+      } catch {
+        finish();
+      }
+    });
   });
 }
 
-async function deleteSnapshotFromIndexedDB(): Promise<void> {
-  const db = await openSnapshotIndexedDB();
-  if (!db) return;
-  await new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(IDB_SNAPSHOT_STORE, 'readwrite');
-      tx.objectStore(IDB_SNAPSHOT_STORE).delete(IDB_LATEST_SEARCH_KEY);
-      tx.oncomplete = () => {
-        db.close();
+function deleteSnapshotFromIndexedDB(): Promise<void> {
+  return enqueueIdbOp(async () => {
+    const db = await openSnapshotIndexedDB();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors
+        }
         resolve();
       };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    } catch {
-      db.close();
-      resolve();
-    }
+      try {
+        const tx = db.transaction(IDB_SNAPSHOT_STORE, 'readwrite');
+        tx.objectStore(IDB_SNAPSHOT_STORE).delete(IDB_LATEST_SEARCH_KEY);
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
+      } catch {
+        finish();
+      }
+    });
   });
 }
 
-export async function consumeSearchReturnSnapshotFromIndexedDB(params: {
-  searchBase: string;
-  query: string;
-  activeTab: 'video' | 'pansou' | 'acg';
-}): Promise<SearchReturnSnapshot | null> {
+export function consumeSearchReturnSnapshotFromIndexedDB(
+  params: {
+    searchBase: string;
+    query: string;
+    activeTab: 'video' | 'pansou' | 'acg';
+  },
+  options?: { allowRemountGrace?: boolean }
+): Promise<SearchReturnSnapshot | null> {
   const normalizedQuery = params.query.trim();
-  if (!normalizedQuery) return null;
+  if (!normalizedQuery) return Promise.resolve(null);
 
-  const db = await openSnapshotIndexedDB();
-  if (!db) return null;
-
-  const stored = await new Promise<SearchReturnSnapshot | null>((resolve) => {
-    try {
-      const tx = db.transaction(IDB_SNAPSHOT_STORE, 'readonly');
-      const req = tx.objectStore(IDB_SNAPSHOT_STORE).get(IDB_LATEST_SEARCH_KEY);
-      req.onsuccess = () => {
-        db.close();
-        resolve((req.result as SearchReturnSnapshot) || null);
-      };
-      req.onerror = () => {
-        db.close();
-        resolve(null);
-      };
-    } catch {
-      db.close();
-      resolve(null);
+  return enqueueIdbOp(async () => {
+    if (
+      options?.allowRemountGrace &&
+      recentConsumedSearchSnapshot &&
+      Date.now() - recentConsumedSearchSnapshot.consumedAt <= REMOUNT_GRACE_MS &&
+      recentConsumedSearchSnapshot.snapshot.results.length > 0 &&
+      doesSnapshotMatchParams(recentConsumedSearchSnapshot.snapshot, params)
+    ) {
+      return recentConsumedSearchSnapshot.snapshot;
     }
+
+    const db = await openSnapshotIndexedDB();
+    if (!db) return null;
+
+    return await new Promise<SearchReturnSnapshot | null>((resolve) => {
+      let finished = false;
+      let matchedSnapshot: SearchReturnSnapshot | null = null;
+      const finish = (result: SearchReturnSnapshot | null) => {
+        if (finished) return;
+        finished = true;
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors
+        }
+        resolve(result);
+      };
+
+      try {
+        const tx = db.transaction(IDB_SNAPSHOT_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_SNAPSHOT_STORE);
+        const req = store.get(IDB_LATEST_SEARCH_KEY);
+        req.onsuccess = () => {
+          const stored = (req.result as SearchReturnSnapshot) || null;
+          if (!stored || !isValidSearchSnapshot(stored)) {
+            return;
+          }
+          if (!isFreshTimestamp(stored.savedAt)) {
+            store.delete(IDB_LATEST_SEARCH_KEY);
+            return;
+          }
+          if (!doesSnapshotMatchParams(stored, params)) {
+            return;
+          }
+          matchedSnapshot = stored;
+          store.delete(IDB_LATEST_SEARCH_KEY);
+        };
+        req.onerror = () => {
+          matchedSnapshot = null;
+        };
+        tx.oncomplete = () => {
+          if (matchedSnapshot) {
+            recentConsumedSearchSnapshot = {
+              snapshot: matchedSnapshot,
+              consumedAt: Date.now(),
+            };
+          }
+          finish(matchedSnapshot);
+        };
+        tx.onerror = () => finish(null);
+        tx.onabort = () => finish(null);
+      } catch {
+        finish(null);
+      }
+    });
   });
-
-  if (!stored || !isValidSearchSnapshot(stored)) {
-    return null;
-  }
-  if (!isFreshTimestamp(stored.savedAt)) {
-    void deleteSnapshotFromIndexedDB();
-    return null;
-  }
-  if (!doesSnapshotMatchParams(stored, params)) {
-    return null;
-  }
-
-  void deleteSnapshotFromIndexedDB();
-  return stored;
 }
 
 function makeResultIdentityKey(item: SearchResult): string {
@@ -463,26 +568,39 @@ export function saveSearchReturnSnapshot(snapshot: SearchReturnSnapshot): void {
   // Asynchronously back up compact snapshot in IndexedDB (survives Safari 5MB sessionStorage limit & MPA fallback)
   void writeSnapshotToIndexedDB(compactSnapshot);
 
-  const preserveKey = `${SEARCH_CACHE_KEY_PREFIX}${snapshot.query.trim()}`;
-  if (
-    setSessionStorageWithCacheEviction(
-      SEARCH_RETURN_SNAPSHOT_KEY,
-      JSON.stringify(compactSnapshot),
-      preserveKey
-    )
-  ) {
+  const preserveKey = buildSearchCacheKey(snapshot.query, {
+    isSpecial: snapshot.searchBase === SPECIAL_SOURCE_BASE,
+    privateLibraryOnly: snapshot.privateLibraryOnly,
+  });
+
+  // Tier 1: try direct write with truncated desc (zero cache eviction)
+  const compactJson = JSON.stringify(compactSnapshot);
+  try {
+    sessionStorage.setItem(SEARCH_RETURN_SNAPSHOT_KEY, compactJson);
     return;
+  } catch {
+    // Fall through to compact / eviction tiers
   }
 
-  // Tier 2: omit descriptions so even 2,000+ results fit well under Safari's 5MB UTF-16 quota
-  const ultraCompactSnapshot: SearchReturnSnapshot = {
+  // Tier 2: omit descriptions so even 2,000+ results fit under Safari's 5MB UTF-16 quota.
+  // Try direct write + incremental stale-cache eviction while preserving current query cache first,
+  // then allow evicting preserveKey as a last resort before metadata-only fallback.
+  const ultraCompactJson = JSON.stringify({
     ...snapshot,
     results: compactResultsForStorage(snapshot.results, { omitDesc: true }),
-  };
+  });
   if (
     setSessionStorageWithCacheEviction(
       SEARCH_RETURN_SNAPSHOT_KEY,
-      JSON.stringify(ultraCompactSnapshot)
+      ultraCompactJson,
+      preserveKey,
+      { allowEvictPreserveKey: false }
+    ) ||
+    setSessionStorageWithCacheEviction(
+      SEARCH_RETURN_SNAPSHOT_KEY,
+      ultraCompactJson,
+      preserveKey,
+      { allowEvictPreserveKey: true }
     )
   ) {
     return;
@@ -490,6 +608,7 @@ export function saveSearchReturnSnapshot(snapshot: SearchReturnSnapshot): void {
 
   // Tier 3: metadata-only fallback in sessionStorage (IndexedDB or progressive search restore handles results)
   try {
+    sessionStorage.removeItem(SEARCH_RETURN_SNAPSHOT_KEY);
     const metadataOnly: SearchReturnSnapshot = {
       ...snapshot,
       results: [],
@@ -587,75 +706,133 @@ export function consumeSearchReturnSnapshot(
   return candidate;
 }
 
-export function getPendingSearchReturnUrl(): string | null {
+function readStoredPansouSnapshot(): PansouReturnSnapshot | null {
+  let candidate = inMemoryPansouSnapshot;
+  if (!candidate && typeof window !== 'undefined') {
+    try {
+      const raw = sessionStorage.getItem(PANSOU_RETURN_SNAPSHOT_KEY);
+      if (raw) {
+        candidate = JSON.parse(raw) as PansouReturnSnapshot;
+      }
+    } catch {
+      clearPansouReturnSnapshot();
+      return null;
+    }
+  }
+  if (!candidate) return null;
+  if (
+    candidate.version !== 1 ||
+    typeof candidate.keyword !== 'string' ||
+    !isFreshTimestamp(candidate.savedAt)
+  ) {
+    clearPansouReturnSnapshot();
+    return null;
+  }
+  return candidate;
+}
+
+function readValidSourceSearchReturnUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  const entries: Array<{ key: string; url: string }> = [
+    { key: SOURCE_SEARCH_SNAPSHOT_KEYS[1], url: '/source-search?special=1' },
+    { key: SOURCE_SEARCH_SNAPSHOT_KEYS[0], url: '/source-search' },
+  ];
+
+  for (const entry of entries) {
+    try {
+      const raw = sessionStorage.getItem(entry.key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as { savedAt?: number } | null;
+      if (!parsed || typeof parsed !== 'object') {
+        sessionStorage.removeItem(entry.key);
+        continue;
+      }
+      if (
+        typeof parsed.savedAt === 'number' &&
+        !isFreshTimestamp(parsed.savedAt)
+      ) {
+        sessionStorage.removeItem(entry.key);
+        continue;
+      }
+      return entry.url;
+    } catch {
+      try {
+        sessionStorage.removeItem(entry.key);
+      } catch {
+        // Ignore storage cleanup errors
+      }
+    }
+  }
+  return null;
+}
+
+export function getPendingSearchReturnUrl(options?: {
+  includeSourceSearch?: boolean;
+}): string | null {
+  const includeSourceSearch = options?.includeSourceSearch !== false;
+
   const searchCandidate = readStoredSearchSnapshot();
   if (searchCandidate && isFreshTimestamp(searchCandidate.savedAt)) {
     const q = (searchCandidate.rawQuery || searchCandidate.query).trim();
     if (q) {
       const base = searchCandidate.searchBase || '/search';
       const tabParam =
-        base === '/under' ? '' : `&type=${searchCandidate.activeTab || 'video'}`;
+        base === SPECIAL_SOURCE_BASE
+          ? ''
+          : `&type=${searchCandidate.activeTab || 'video'}`;
       return `${base}?q=${encodeURIComponent(q)}${tabParam}`;
     }
   }
 
-  let pansouCandidate = inMemoryPansouSnapshot;
-  if (!pansouCandidate && typeof window !== 'undefined') {
-    try {
-      const raw = sessionStorage.getItem(PANSOU_RETURN_SNAPSHOT_KEY);
-      if (raw) {
-        pansouCandidate = JSON.parse(raw) as PansouReturnSnapshot;
-      }
-    } catch {
-      pansouCandidate = null;
-    }
-  }
-  if (
-    pansouCandidate &&
-    isFreshTimestamp(pansouCandidate.savedAt) &&
-    pansouCandidate.keyword?.trim()
-  ) {
+  const pansouCandidate = readStoredPansouSnapshot();
+  if (pansouCandidate && pansouCandidate.keyword.trim()) {
     return `/search?q=${encodeURIComponent(
       pansouCandidate.keyword.trim()
     )}&type=pansou`;
   }
 
-  if (typeof window !== 'undefined') {
-    try {
-      if (sessionStorage.getItem('source_search_state_special')) {
-        return '/source-search?special=1';
-      }
-      if (sessionStorage.getItem('source_search_state')) {
-        return '/source-search';
-      }
-    } catch {
-      // Ignore storage access errors
-    }
+  if (includeSourceSearch) {
+    return readValidSourceSearchReturnUrl();
   }
 
   return null;
 }
 
 export function hasPendingReturnToSearch(): boolean {
-  const searchCandidate = readStoredSearchSnapshot();
-  if (searchCandidate && isFreshTimestamp(searchCandidate.savedAt)) {
-    return true;
-  }
-  if (inMemoryPansouSnapshot && isFreshTimestamp(inMemoryPansouSnapshot.savedAt)) {
-    return true;
-  }
-  if (typeof window === 'undefined') return false;
+  return getPendingSearchReturnUrl({ includeSourceSearch: true }) !== null;
+}
 
-  try {
-    if (sessionStorage.getItem(PANSOU_RETURN_SNAPSHOT_KEY)) {
-      return true;
-    }
-    return SOURCE_SEARCH_SNAPSHOT_KEYS.some(
-      (key) => !!sessionStorage.getItem(key)
-    );
-  } catch {
+export function handlePlaybackSearchNavClick(
+  e: {
+    metaKey: boolean;
+    ctrlKey: boolean;
+    shiftKey: boolean;
+    altKey: boolean;
+    button: number;
+    preventDefault: () => void;
+  },
+  pathname: string,
+  push: (href: string) => void
+): boolean {
+  if (
+    e.metaKey ||
+    e.ctrlKey ||
+    e.shiftKey ||
+    e.altKey ||
+    e.button !== 0 ||
+    (pathname !== '/play' && pathname !== '/duanju/play')
+  ) {
     return false;
   }
+  // Clicking the Search nav button should only restore /search or /under queries,
+  // never hijack users into /source-search.
+  const pendingUrl = getPendingSearchReturnUrl({ includeSourceSearch: false });
+  if (!pendingUrl) {
+    return false;
+  }
+  e.preventDefault();
+  push(pendingUrl);
+  return true;
 }
 
 export function savePansouReturnSnapshot(snapshot: PansouReturnSnapshot): void {
@@ -687,23 +864,8 @@ export function consumePansouReturnSnapshot(params: {
     return null;
   }
 
-  let candidate = inMemoryPansouSnapshot;
-  if (!candidate && typeof window !== 'undefined') {
-    try {
-      const raw = sessionStorage.getItem(PANSOU_RETURN_SNAPSHOT_KEY);
-      if (raw) {
-        candidate = JSON.parse(raw) as PansouReturnSnapshot;
-      }
-    } catch {
-      candidate = null;
-    }
-  }
+  const candidate = readStoredPansouSnapshot();
   if (!candidate) return null;
-
-  if (!isFreshTimestamp(candidate.savedAt)) {
-    clearPansouReturnSnapshot();
-    return null;
-  }
 
   const cloudTypesKey = params.cloudTypes.slice().sort().join(',');
   if (

@@ -199,7 +199,7 @@ function normalizeContentTitle(title: string) {
       String.fromCharCode(char.charCodeAt(0) - 0xfee0)
     )
     .replace(/[()（）[\]【】{}「」『』<>《》]/g, '')
-    .replace(/[^\w\u4e00-\u9fa5]/g, '')
+    .replace(/[^\w\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af]/g, '')
     .toLowerCase();
 }
 
@@ -221,7 +221,8 @@ function buildLegacyEpisodeProgressContentKey(
   identity: EpisodeProgressContentIdentity
 ) {
   const title = normalizeContentTitle(identity.title || '');
-  const year = String(identity.year || '').trim();
+  const rawYear = String(identity.year || '').trim();
+  const year = rawYear.toLowerCase() === 'unknown' ? '' : rawYear;
   const searchType = String(identity.searchType || '').trim().toLowerCase();
 
   if (!title) {

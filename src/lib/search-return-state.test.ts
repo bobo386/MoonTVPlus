@@ -1,4 +1,5 @@
 import {
+  buildSearchCacheKey,
   clearPansouReturnSnapshot,
   clearSearchReturnSnapshot,
   clearTVSearchReturnSnapshot,
@@ -6,11 +7,14 @@ import {
   computeDesiredViewportOffset,
   consumePansouReturnSnapshot,
   consumeSearchReturnSnapshot,
+  consumeSearchReturnSnapshotFromIndexedDB,
   consumeTVSearchReturnSnapshot,
   getPageScrollTop,
   getPendingSearchReturnUrl,
+  handlePlaybackSearchNavClick,
   hasPendingReturnToSearch,
   mergeRestoredResultsWithCache,
+  PANSOU_RETURN_SNAPSHOT_KEY,
   savePansouReturnSnapshot,
   saveSearchReturnSnapshot,
   saveTVSearchReturnSnapshot,
@@ -78,6 +82,10 @@ describe('search-return-state', () => {
     clearTVSearchReturnSnapshot();
     document.body.scrollTop = 0;
     document.documentElement.scrollTop = 0;
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
   describe('saveSearchReturnSnapshot & consumeSearchReturnSnapshot', () => {
@@ -249,6 +257,57 @@ describe('search-return-state', () => {
       jest.restoreAllMocks();
     });
 
+    it('evicts stale caches incrementally and preserves special/private current query cache across tier fallback', () => {
+      const originalSetItem = Storage.prototype.setItem;
+      const currentCacheKey = buildSearchCacheKey('庆余年', {
+        isSpecial: true,
+        privateLibraryOnly: true,
+      });
+      expect(currentCacheKey).toBe('search_cache_庆余年_special_private');
+
+      sessionStorage.setItem(
+        'search_cache_最旧词',
+        JSON.stringify({ updatedAt: 100, data: 'old' })
+      );
+      sessionStorage.setItem(
+        'search_cache_较新词',
+        JSON.stringify({ updatedAt: 500, data: 'newer' })
+      );
+      sessionStorage.setItem(
+        currentCacheKey,
+        JSON.stringify({ updatedAt: 900, status: 'complete', results: [] })
+      );
+
+      jest
+        .spyOn(Storage.prototype, 'setItem')
+        .mockImplementation(function (this: Storage, key: string, val: string) {
+          if (key === SEARCH_RETURN_SNAPSHOT_KEY) {
+            if (val.includes('剧情简介')) {
+              throw new DOMException('QuotaExceededError');
+            }
+            if (sessionStorage.getItem('search_cache_最旧词') !== null) {
+              throw new DOMException('QuotaExceededError');
+            }
+          }
+          return originalSetItem.call(this, key, val);
+        });
+
+      saveSearchReturnSnapshot(
+        makeSnapshot({
+          searchBase: '/under',
+          privateLibraryOnly: true,
+          results: [makeMovie({ desc: '剧情简介'.repeat(20) })],
+        })
+      );
+
+      // Oldest stale cache evicted, newer cache and current special/private cache preserved
+      expect(sessionStorage.getItem('search_cache_最旧词')).toBeNull();
+      expect(sessionStorage.getItem('search_cache_较新词')).not.toBeNull();
+      expect(sessionStorage.getItem(currentCacheKey)).not.toBeNull();
+
+      jest.restoreAllMocks();
+    });
+
     it('falls back to metadata-only snapshot when sessionStorage hits quota on all non-empty result tiers', () => {
       const originalSetItem = Storage.prototype.setItem;
       jest
@@ -338,6 +397,91 @@ describe('search-return-state', () => {
       clearSearchReturnSnapshot();
       sessionStorage.setItem('source_search_state', '{"q":"abc"}');
       expect(getPendingSearchReturnUrl()).toBe('/source-search');
+      expect(getPendingSearchReturnUrl({ includeSourceSearch: false })).toBeNull();
+    });
+
+    it('enforces TTL for pansou and source-search snapshots and prevents Search nav from hijacking to source-search', () => {
+      const expiredAt = Date.now() - 31 * 60 * 1000;
+      sessionStorage.setItem(
+        PANSOU_RETURN_SNAPSHOT_KEY,
+        JSON.stringify({
+          version: 1,
+          keyword: '过期网盘',
+          cloudTypesKey: '',
+          results: { total: 0, merged_by_type: {} },
+          selectedType: 'all',
+          scrollTop: 0,
+          focusedLinkUrl: null,
+          focusedOffsetTop: null,
+          savedAt: expiredAt,
+        })
+      );
+      expect(hasPendingReturnToSearch()).toBe(false);
+      expect(sessionStorage.getItem(PANSOU_RETURN_SNAPSHOT_KEY)).toBeNull();
+
+      sessionStorage.setItem(
+        'source_search_state',
+        JSON.stringify({ videos: [], savedAt: expiredAt })
+      );
+      expect(hasPendingReturnToSearch()).toBe(false);
+      expect(getPendingSearchReturnUrl()).toBeNull();
+      expect(sessionStorage.getItem('source_search_state')).toBeNull();
+
+      // Fresh source_search_state is returned by Back fallback, NOT by Search nav button
+      sessionStorage.setItem(
+        'source_search_state',
+        JSON.stringify({ videos: [makeMovie()], savedAt: Date.now() })
+      );
+      const push = jest.fn();
+      const preventDefault = jest.fn();
+      const interceptedForSourceSearch = handlePlaybackSearchNavClick(
+        {
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+          button: 0,
+          preventDefault,
+        },
+        '/play',
+        push
+      );
+      expect(interceptedForSourceSearch).toBe(false);
+      expect(push).not.toHaveBeenCalled();
+
+      // Fresh video search snapshot intercepts plain click on /play but not with modifier keys
+      saveSearchReturnSnapshot(makeSnapshot({ query: '三体', rawQuery: '三体' }));
+      const interceptedWithMeta = handlePlaybackSearchNavClick(
+        {
+          metaKey: true,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+          button: 0,
+          preventDefault,
+        },
+        '/play',
+        push
+      );
+      expect(interceptedWithMeta).toBe(false);
+
+      const intercepted = handlePlaybackSearchNavClick(
+        {
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+          button: 0,
+          preventDefault,
+        },
+        '/play',
+        push
+      );
+      expect(intercepted).toBe(true);
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+      expect(push).toHaveBeenCalledWith(
+        `/search?q=${encodeURIComponent('三体')}&type=video`
+      );
     });
 
     it('discards expired snapshots past TTL', () => {
@@ -438,6 +582,166 @@ describe('search-return-state', () => {
       expect(restored?.searched).toBe('繁花');
       expect(restored?.focusedItemKey).toBe('繁花-tv-2023');
       expect(consumeTVSearchReturnSnapshot()).toBeNull();
+    });
+  });
+
+  describe('IndexedDB fallback & remount grace', () => {
+    const originalIndexedDB = (globalThis as Record<string, unknown>).indexedDB;
+
+    function installMockIndexedDB(options?: { abortRead?: boolean }) {
+      const storeMap = new Map<string, unknown>();
+      let closeCount = 0;
+
+      const mockIDB = {
+        open: () => {
+          const openReq: Record<string, unknown> = {};
+          const db = {
+            objectStoreNames: { contains: () => true },
+            createObjectStore: jest.fn(),
+            close: () => {
+              closeCount += 1;
+            },
+            transaction: () => {
+              const tx: Record<string, unknown> = {};
+              const objectStore = () => ({
+                put: (value: unknown, key: string) => {
+                  storeMap.set(key, value);
+                  queueMicrotask(() => {
+                    (tx.oncomplete as (() => void) | undefined)?.();
+                  });
+                },
+                delete: (key: string) => {
+                  storeMap.delete(key);
+                  queueMicrotask(() => {
+                    (tx.oncomplete as (() => void) | undefined)?.();
+                  });
+                },
+                get: (key: string) => {
+                  const getReq: Record<string, unknown> = {};
+                  queueMicrotask(() => {
+                    if (options?.abortRead) {
+                      (tx.onabort as (() => void) | undefined)?.();
+                      return;
+                    }
+                    getReq.result = storeMap.get(key);
+                    (getReq.onsuccess as (() => void) | undefined)?.();
+                    queueMicrotask(() => {
+                      (tx.oncomplete as (() => void) | undefined)?.();
+                    });
+                  });
+                  return getReq;
+                },
+              });
+              tx.objectStore = objectStore;
+              return tx;
+            },
+          };
+          openReq.result = db;
+          queueMicrotask(() => {
+            (openReq.onsuccess as (() => void) | undefined)?.();
+          });
+          return openReq;
+        },
+      };
+
+      Object.defineProperty(globalThis, 'indexedDB', {
+        configurable: true,
+        writable: true,
+        value: mockIDB,
+      });
+
+      return {
+        storeMap,
+        getCloseCount: () => closeCount,
+      };
+    }
+
+    afterEach(() => {
+      Object.defineProperty(globalThis, 'indexedDB', {
+        configurable: true,
+        writable: true,
+        value: originalIndexedDB,
+      });
+    });
+
+    it('hydrates full snapshot from IndexedDB across concurrent StrictMode remounts', async () => {
+      installMockIndexedDB();
+
+      const originalSetItem = Storage.prototype.setItem;
+      jest
+        .spyOn(Storage.prototype, 'setItem')
+        .mockImplementation(function (this: Storage, key: string, val: string) {
+          if (key === SEARCH_RETURN_SNAPSHOT_KEY && val.includes('"id":"101"')) {
+            throw new DOMException('QuotaExceededError');
+          }
+          return originalSetItem.call(this, key, val);
+        });
+
+      saveSearchReturnSnapshot(makeSnapshot({ scrollTop: 2800 }));
+      const storedMetaRaw = sessionStorage.getItem(SEARCH_RETURN_SNAPSHOT_KEY);
+
+      // Simulate full MPA reload clearing in-memory snapshot while keeping IDB & sessionStorage metadata
+      clearSearchReturnSnapshot({ keepRemountGrace: true });
+      sessionStorage.setItem(SEARCH_RETURN_SNAPSHOT_KEY, storedMetaRaw as string);
+
+      const meta = consumeSearchReturnSnapshot(
+        { searchBase: '/search', query: '庆余年', activeTab: 'video' },
+        { allowRemountGrace: true }
+      );
+      expect(meta?.results).toEqual([]);
+
+      // Simulate React 18 StrictMode firing two back-to-back IDB hydration calls
+      const [firstHydration, secondHydration] = await Promise.all([
+        consumeSearchReturnSnapshotFromIndexedDB(
+          { searchBase: '/search', query: '庆余年', activeTab: 'video' },
+          { allowRemountGrace: true }
+        ),
+        consumeSearchReturnSnapshotFromIndexedDB(
+          { searchBase: '/search', query: '庆余年', activeTab: 'video' },
+          { allowRemountGrace: true }
+        ),
+      ]);
+
+      expect(firstHydration?.results).toHaveLength(1);
+      expect(secondHydration?.results).toHaveLength(1);
+      expect(secondHydration?.scrollTop).toBe(2800);
+
+      // Without grace window, IDB has already been consumed and returns null
+      const thirdWithoutGrace = await consumeSearchReturnSnapshotFromIndexedDB({
+        searchBase: '/search',
+        query: '庆余年',
+        activeTab: 'video',
+      });
+      expect(thirdWithoutGrace).toBeNull();
+
+      jest.restoreAllMocks();
+    });
+
+    it('serializes save followed by clear so delete always wins over prior write', async () => {
+      const { storeMap } = installMockIndexedDB();
+
+      saveSearchReturnSnapshot(makeSnapshot({ scrollTop: 1200 }));
+      clearSearchReturnSnapshot();
+
+      const restored = await consumeSearchReturnSnapshotFromIndexedDB({
+        searchBase: '/search',
+        query: '庆余年',
+        activeTab: 'video',
+      });
+      expect(restored).toBeNull();
+      expect(storeMap.size).toBe(0);
+    });
+
+    it('resolves null and closes DB handle when IndexedDB transaction aborts', async () => {
+      const { getCloseCount } = installMockIndexedDB({ abortRead: true });
+
+      const restored = await consumeSearchReturnSnapshotFromIndexedDB({
+        searchBase: '/search',
+        query: '庆余年',
+        activeTab: 'video',
+      });
+      expect(restored).toBeNull();
+      expect(getCloseCount()).toBeGreaterThanOrEqual(1);
     });
   });
 });
