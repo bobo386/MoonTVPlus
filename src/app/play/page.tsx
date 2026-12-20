@@ -67,7 +67,11 @@ import {
 } from '@/lib/db.client';
 import { getDoubanDetail } from '@/lib/douban.client';
 import { isEpisodeHiddenByFilter, normalizeEpisodeFilterConfig } from '@/lib/episode-filter';
-import { hasPendingReturnToSearch } from '@/lib/search-return-state';
+import {
+  getPendingSearchReturnUrl,
+  hasPendingReturnToSearch,
+  setSessionStorageWithCacheEviction,
+} from '@/lib/search-return-state';
 import { appendSpecialSourceParam, isSpecialSourceContext } from '@/lib/special-source.client';
 import {
   buildEpisodeProgressContentKey,
@@ -507,9 +511,25 @@ function PlayPageClient() {
     };
   }, []);
 
-  // 组件卸载时清理定时器
+  const isMountedRef = useRef(true);
+  const replacePlayUrlState = useCallback((mutateUrl: (url: URL) => void) => {
+    if (
+      typeof window === 'undefined' ||
+      !isMountedRef.current ||
+      window.location.pathname !== '/play'
+    ) {
+      return;
+    }
+    const nextUrl = new URL(window.location.href);
+    mutateUrl(nextUrl);
+    window.history.replaceState(window.history.state, '', nextUrl.toString());
+  }, []);
+
+  // 组件卸载时清理定时器并标记卸载，防止后台异步优选完成后跨页篡改 URL
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       clearRefreshTimer();
     };
   }, []);
@@ -5863,9 +5883,13 @@ function PlayPageClient() {
           query: query.trim(),
           updatedAt: Date.now(),
         };
-        sessionStorage.setItem(cacheKey, JSON.stringify(payload));
-      } catch (error) {
-        console.error('[Play] 写入缓存失败:', error);
+        setSessionStorageWithCacheEviction(
+          cacheKey,
+          JSON.stringify(payload),
+          cacheKey
+        );
+      } catch {
+        // Ignore when single result set exceeds browser sessionStorage quota
       }
     };
 
@@ -5956,7 +5980,14 @@ function PlayPageClient() {
       );
     };
 
+    let initCancelled = false;
+    const shouldAbortInit = () =>
+      initCancelled ||
+      !isMountedRef.current ||
+      (typeof window !== 'undefined' && window.location.pathname !== '/play');
+
     const initAll = async () => {
+      if (shouldAbortInit()) return;
       if (currentSource === 'directplay') {
         if (!currentId) {
           setError('缺少直链地址');
@@ -6009,12 +6040,12 @@ function PlayPageClient() {
         setSourceSearchLoading(false);
         setBackgroundSourcesLoading(false);
 
-        const newUrl = new URL(window.location.href);
-        newUrl.searchParams.set('source', 'directplay');
-        newUrl.searchParams.set('id', currentId);
-        newUrl.searchParams.delete('prefer');
-        newUrl.searchParams.delete('fileName');
-        window.history.replaceState(window.history.state, '', newUrl.toString());
+        replacePlayUrlState((newUrl) => {
+          newUrl.searchParams.set('source', 'directplay');
+          newUrl.searchParams.set('id', currentId);
+          newUrl.searchParams.delete('prefer');
+          newUrl.searchParams.delete('fileName');
+        });
 
         setLoadingStage('ready');
         setLoadingMessage('✨ 准备就绪，即将开始播放...');
@@ -6279,25 +6310,27 @@ function PlayPageClient() {
         );
       }
 
-      // 规范URL参数
-      const newUrl = new URL(window.location.href);
-      newUrl.searchParams.set('source', detailData.source);
-      newUrl.searchParams.set('id', detailData.id);
-      newUrl.searchParams.set('year', detailData.year);
-      newUrl.searchParams.set('title', detailData.title);
-      // 线路参数与当前生效线路保持一致
-      const activeLineName = detailData.activeLine || '';
-      if (activeLineName) {
-        newUrl.searchParams.set('line', activeLineName);
-      } else {
-        newUrl.searchParams.delete('line');
-      }
-      newUrl.searchParams.delete('prefer');
-      // 只有当元数据不是从文件获取时，才删除fileName参数
-      if (detailData.metadataSource !== 'file') {
-        newUrl.searchParams.delete('fileName');
-      }
-      window.history.replaceState(window.history.state, '', newUrl.toString());
+      // 规范URL参数（若用户已在加载/优选过程中返回离开播放页，则立即中止，避免污染搜索页 URL）
+      if (shouldAbortInit()) return;
+      const resolvedDetail = detailData;
+      replacePlayUrlState((newUrl) => {
+        newUrl.searchParams.set('source', resolvedDetail.source);
+        newUrl.searchParams.set('id', resolvedDetail.id);
+        newUrl.searchParams.set('year', resolvedDetail.year);
+        newUrl.searchParams.set('title', resolvedDetail.title);
+        // 线路参数与当前生效线路保持一致
+        const activeLineName = resolvedDetail.activeLine || '';
+        if (activeLineName) {
+          newUrl.searchParams.set('line', activeLineName);
+        } else {
+          newUrl.searchParams.delete('line');
+        }
+        newUrl.searchParams.delete('prefer');
+        // 只有当元数据不是从文件获取时，才删除fileName参数
+        if (resolvedDetail.metadataSource !== 'file') {
+          newUrl.searchParams.delete('fileName');
+        }
+      });
 
       setLoadingStage('ready');
       setLoadingMessage('✨ 准备就绪，即将开始播放...');
@@ -6391,11 +6424,16 @@ function PlayPageClient() {
 
       // 短暂延迟让用户看到完成状态
       setTimeout(() => {
-        setLoading(false);
+        if (!shouldAbortInit()) {
+          setLoading(false);
+        }
       }, 1000);
     };
 
     initAll();
+    return () => {
+      initCancelled = true;
+    };
   }, []);
 
   // 跳过片头片尾配置处理
@@ -6671,18 +6709,20 @@ function PlayPageClient() {
       resumeTimeRef.current = resumeTime;
 
       // 更新URL参数（不刷新页面）
-      const newUrl = new URL(window.location.href);
-      newUrl.searchParams.set('source', newSource);
-      newUrl.searchParams.set('id', newId);
-      newUrl.searchParams.set('year', newDetail.year);
-      newUrl.searchParams.set('title', newDetail.title || newTitle);
-      // 线路跟着源走：tvbox 带当前线路，其它源清掉
-      if (newDetail.activeLine) {
-        newUrl.searchParams.set('line', newDetail.activeLine);
-      } else {
-        newUrl.searchParams.delete('line');
-      }
-      window.history.replaceState(window.history.state, '', newUrl.toString());
+      if (!isMountedRef.current) return;
+      const resolvedNewDetail = newDetail;
+      replacePlayUrlState((newUrl) => {
+        newUrl.searchParams.set('source', newSource);
+        newUrl.searchParams.set('id', newId);
+        newUrl.searchParams.set('year', resolvedNewDetail.year);
+        newUrl.searchParams.set('title', resolvedNewDetail.title || newTitle);
+        // 线路跟着源走：tvbox 带当前线路，其它源清掉
+        if (resolvedNewDetail.activeLine) {
+          newUrl.searchParams.set('line', resolvedNewDetail.activeLine);
+        } else {
+          newUrl.searchParams.delete('line');
+        }
+      });
 
       // 如果是小雅源，检查并应用纠错信息
       let finalTitle = newDetail.title || newTitle;
@@ -6868,9 +6908,10 @@ function PlayPageClient() {
             );
 
       // URL 带上网选线路，分享/刷新都从这条线路进
-      const newUrl = new URL(window.location.href);
-      newUrl.searchParams.set('line', lineInfo.name);
-      window.history.replaceState(window.history.state, '', newUrl.toString());
+      if (!isMountedRef.current) return;
+      replacePlayUrlState((newUrl) => {
+        newUrl.searchParams.set('line', lineInfo.name);
+      });
 
       // 立即把线路写进播放记录：选集沿用原记录，只换线路
       try {
@@ -11372,6 +11413,11 @@ function PlayPageClient() {
                       window.history.back();
                       return;
                     }
+                    const pendingUrl = getPendingSearchReturnUrl();
+                    if (pendingUrl) {
+                      router.push(pendingUrl);
+                      return;
+                    }
                     if (videoTitle) {
                       router.push(
                         appendSpecialSourceParam(
@@ -12090,7 +12136,7 @@ function PlayPageClient() {
                                 const y = videoYear || detail?.year;
                                 if (y) params.set('year', y);
                                 if (fileName) params.set('fileName', fileName);
-                                router.push(`/duanju/play?${params.toString()}`);
+                                router.replace(`/duanju/play?${params.toString()}`);
                               }}
                               className='group relative flex items-center justify-center gap-1 w-8 h-8 lg:w-auto lg:h-auto lg:px-2 lg:py-1.5 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-xs font-medium rounded-md transition-all duration-200 shadow-sm hover:shadow-md cursor-pointer overflow-hidden border border-emerald-400 flex-shrink-0'
                               title='切换到短剧竖屏模式'

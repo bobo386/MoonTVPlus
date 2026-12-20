@@ -8,6 +8,7 @@ import {
   consumeSearchReturnSnapshot,
   consumeTVSearchReturnSnapshot,
   getPageScrollTop,
+  getPendingSearchReturnUrl,
   hasPendingReturnToSearch,
   mergeRestoredResultsWithCache,
   savePansouReturnSnapshot,
@@ -162,14 +163,98 @@ describe('search-return-state', () => {
       expect(restored?.results[0].episodes_titles).toEqual(['第1话']);
     });
 
-    it('falls back to metadata-only snapshot when sessionStorage hits quota on full list', () => {
+    it('evicts stale search_cache_* entries when sessionStorage hits quota so compact results still persist', () => {
       const originalSetItem = Storage.prototype.setItem;
-      let callCount = 0;
+      sessionStorage.setItem(
+        'search_cache_旧词',
+        JSON.stringify({ updatedAt: 1000, data: 'x'.repeat(2048) })
+      );
+
       jest
         .spyOn(Storage.prototype, 'setItem')
         .mockImplementation(function (this: Storage, key: string, val: string) {
-          callCount += 1;
-          if (callCount === 1) {
+          if (
+            key === SEARCH_RETURN_SNAPSHOT_KEY &&
+            sessionStorage.getItem('search_cache_旧词') !== null
+          ) {
+            throw new DOMException('QuotaExceededError');
+          }
+          return originalSetItem.call(this, key, val);
+        });
+
+      saveSearchReturnSnapshot(makeSnapshot({ scrollTop: 3120 }));
+      expect(sessionStorage.getItem('search_cache_旧词')).toBeNull();
+
+      const storedRaw = sessionStorage.getItem(SEARCH_RETURN_SNAPSHOT_KEY);
+      clearSearchReturnSnapshot();
+      sessionStorage.setItem(SEARCH_RETURN_SNAPSHOT_KEY, storedRaw as string);
+
+      const restored = consumeSearchReturnSnapshot({
+        searchBase: '/search',
+        query: '庆余年',
+        activeTab: 'video',
+      });
+
+      expect(restored?.scrollTop).toBe(3120);
+      expect(restored?.results).toHaveLength(1);
+
+      jest.restoreAllMocks();
+    });
+
+    it('falls back to tier-2 ultra-compact (omitDesc) when tier-1 with desc exceeds quota', () => {
+      const originalSetItem = Storage.prototype.setItem;
+      const longDesc = '剧情简介'.repeat(40);
+      jest
+        .spyOn(Storage.prototype, 'setItem')
+        .mockImplementation(function (this: Storage, key: string, val: string) {
+          if (key === SEARCH_RETURN_SNAPSHOT_KEY && val.includes('剧情简介')) {
+            throw new DOMException('QuotaExceededError');
+          }
+          return originalSetItem.call(this, key, val);
+        });
+
+      saveSearchReturnSnapshot(
+        makeSnapshot({
+          scrollTop: 1980,
+          results: [
+            makeMovie({
+              desc: longDesc,
+              lines: [
+                {
+                  name: '线路1',
+                  episodes: ['u1', 'u2'],
+                  episodes_titles: ['第1集', '第2集'],
+                },
+              ],
+            }),
+          ],
+        })
+      );
+
+      const storedRaw = sessionStorage.getItem(SEARCH_RETURN_SNAPSHOT_KEY);
+      clearSearchReturnSnapshot();
+      sessionStorage.setItem(SEARCH_RETURN_SNAPSHOT_KEY, storedRaw as string);
+
+      const restored = consumeSearchReturnSnapshot({
+        searchBase: '/search',
+        query: '庆余年',
+        activeTab: 'video',
+      });
+
+      expect(restored?.scrollTop).toBe(1980);
+      expect(restored?.results).toHaveLength(1);
+      expect(restored?.results[0].desc).toBeUndefined();
+      expect(restored?.results[0].lines).toBeUndefined();
+
+      jest.restoreAllMocks();
+    });
+
+    it('falls back to metadata-only snapshot when sessionStorage hits quota on all non-empty result tiers', () => {
+      const originalSetItem = Storage.prototype.setItem;
+      jest
+        .spyOn(Storage.prototype, 'setItem')
+        .mockImplementation(function (this: Storage, key: string, val: string) {
+          if (key === SEARCH_RETURN_SNAPSHOT_KEY && val.includes('"id":"101"')) {
             throw new DOMException('QuotaExceededError');
           }
           return originalSetItem.call(this, key, val);
@@ -190,6 +275,69 @@ describe('search-return-state', () => {
       expect(restored?.results).toEqual([]);
 
       jest.restoreAllMocks();
+    });
+
+    it('supports allowRemountGrace for React double-mount transitions without affecting standard single-consume', () => {
+      saveSearchReturnSnapshot(makeSnapshot({ scrollTop: 1480 }));
+
+      const first = consumeSearchReturnSnapshot(
+        {
+          searchBase: '/search',
+          query: '庆余年',
+          activeTab: 'video',
+        },
+        { allowRemountGrace: true }
+      );
+      expect(first?.scrollTop).toBe(1480);
+
+      const secondWithGrace = consumeSearchReturnSnapshot(
+        {
+          searchBase: '/search',
+          query: '庆余年',
+          activeTab: 'video',
+        },
+        { allowRemountGrace: true }
+      );
+      expect(secondWithGrace?.scrollTop).toBe(1480);
+
+      const withoutGrace = consumeSearchReturnSnapshot({
+        searchBase: '/search',
+        query: '庆余年',
+        activeTab: 'video',
+      });
+      expect(withoutGrace).toBeNull();
+    });
+
+    it('builds pending return URLs across video search, special entry, pansou, and source-search', () => {
+      expect(getPendingSearchReturnUrl()).toBeNull();
+
+      saveSearchReturnSnapshot(
+        makeSnapshot({
+          searchBase: '/search',
+          query: '凡人修仙传',
+          rawQuery: '凡人修仙传',
+          activeTab: 'video',
+        })
+      );
+      expect(getPendingSearchReturnUrl()).toBe(
+        `/search?q=${encodeURIComponent('凡人修仙传')}&type=video`
+      );
+
+      saveSearchReturnSnapshot(
+        makeSnapshot({
+          searchBase: '/under',
+          query: '测试词',
+          rawQuery: '测试词',
+          activeTab: 'video',
+        })
+      );
+      expect(getPendingSearchReturnUrl()).toBe(
+        `/under?q=${encodeURIComponent('测试词')}`
+      );
+
+      clearSearchReturnSnapshot();
+      sessionStorage.setItem('source_search_state', '{"q":"abc"}');
+      expect(getPendingSearchReturnUrl()).toBe('/source-search');
     });
 
     it('discards expired snapshots past TTL', () => {

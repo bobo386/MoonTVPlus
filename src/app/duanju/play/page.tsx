@@ -31,6 +31,7 @@ import {
   createAdFilteringHlsLoader,
   loadCustomAdFilterCode,
 } from '@/lib/hls-ad-filter.client';
+import { getPendingSearchReturnUrl } from '@/lib/search-return-state';
 import { appendSpecialSourceParam } from '@/lib/special-source.client';
 import type { SearchResult } from '@/lib/types';
 import { getVideoResolutionFromM3u8 } from '@/lib/utils';
@@ -1368,8 +1369,16 @@ function DuanjuPlayClient() {
   /* ---------- 导航 ---------- */
   const goBack = useCallback(() => {
     saveCurrentProgress();
-    if (window.history.length > 1) router.back();
-    else router.push('/duanju');
+    if (typeof window !== 'undefined' && window.history.length > 1) {
+      window.history.back();
+      return;
+    }
+    const pendingSearchUrl = getPendingSearchReturnUrl();
+    if (pendingSearchUrl) {
+      router.push(pendingSearchUrl);
+      return;
+    }
+    router.push('/duanju');
   }, [router, saveCurrentProgress]);
 
   const navigateTo = useCallback(
@@ -1380,7 +1389,7 @@ function DuanjuPlayClient() {
       const y = s.year || '';
       if (y) p.set('year', y);
       if (typeof episodeIdx === 'number') p.set('episode', String(episodeIdx));
-      router.push(`/duanju/play?${p.toString()}`);
+      router.replace(`/duanju/play?${p.toString()}`);
     },
     [router, saveCurrentProgress]
   );
@@ -1393,7 +1402,7 @@ function DuanjuPlayClient() {
     if (titleParam) p.set('title', titleParam);
     if (yearParam) p.set('year', yearParam);
     if (fileNameParam) p.set('fileName', fileNameParam);
-    router.push(`/play?${p.toString()}`);
+    router.replace(`/play?${p.toString()}`);
   }, [router, saveCurrentProgress, sourceParam, idParam, titleParam, yearParam, fileNameParam]);
 
   /* ---------- 下载 ---------- */
