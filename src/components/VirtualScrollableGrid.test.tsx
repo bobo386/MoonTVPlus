@@ -1,4 +1,4 @@
-import { render } from '@testing-library/react';
+import { act, render } from '@testing-library/react';
 import React from 'react';
 
 import VirtualScrollableGrid from '@/components/VirtualScrollableGrid';
@@ -42,5 +42,182 @@ describe('VirtualScrollableGrid restoration', () => {
 
     expect(queryByTestId('card-96')).not.toBeNull();
     expect(document.body.scrollTop).toBeGreaterThan(0);
+  });
+
+  it('does not duplicate data-search-item-key, data-testid, or refs in hidden measureGrid', () => {
+    const registeredNodes = new Map<string, HTMLElement>();
+    const items = Array.from({ length: 60 }, (_, index) => (
+      <div
+        key={`card-${index}`}
+        ref={(el) => {
+          if (el) registeredNodes.set(`key-${index}`, el);
+        }}
+        data-search-item-key={`key-${index}`}
+        data-testid={`card-${index}`}
+        style={{ pointerEvents: 'auto' }}
+      >
+        Card {index}
+      </div>
+    ));
+
+    const { container, getAllByTestId } = render(
+      <VirtualScrollableGrid
+        gridClassName='grid grid-cols-6'
+        minItemWidth={180}
+        maxContentWidth={1200}
+        initialTargetIndex={16}
+        initialTargetOffsetTop={120}
+        initialScrollTop={640}
+      >
+        {items}
+      </VirtualScrollableGrid>
+    );
+
+    expect(getAllByTestId('card-16')).toHaveLength(1);
+    expect(
+      container.querySelectorAll('[data-search-item-key="key-16"]')
+    ).toHaveLength(1);
+
+    const registered = registeredNodes.get('key-16');
+    expect(registered).toBeDefined();
+    expect(registered?.closest('[data-virtual-measure-item]')).toBeNull();
+
+    const measureWrapper = container
+      .querySelector('[data-virtual-measure-item]')
+      ?.closest('[aria-hidden="true"]') as HTMLElement | null;
+    expect(measureWrapper?.style.visibility).toBe('hidden');
+    expect(measureWrapper?.style.pointerEvents).toBe('none');
+  });
+
+  it('updates virtual slice when non-bubbling scroll event fires on document.body (WebKit)', () => {
+    const rafQueue: FrameRequestCallback[] = [];
+    jest
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((cb: FrameRequestCallback) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      });
+
+    const items = Array.from({ length: 180 }, (_, index) => (
+      <div key={`card-${index}`} data-testid={`card-${index}`}>
+        Card {index}
+      </div>
+    ));
+
+    const { container, queryByTestId } = render(
+      <VirtualScrollableGrid
+        gridClassName='grid grid-cols-6'
+        minItemWidth={180}
+        maxContentWidth={1200}
+      >
+        {items}
+      </VirtualScrollableGrid>
+    );
+
+    const gridRoot = container.firstElementChild as HTMLElement;
+    jest.spyOn(gridRoot, 'getBoundingClientRect').mockImplementation(() => ({
+      top: 120 - document.body.scrollTop,
+      bottom: 10000 - document.body.scrollTop,
+      left: 0,
+      right: 1200,
+      width: 1200,
+      height: 9880,
+      x: 0,
+      y: 120 - document.body.scrollTop,
+      toJSON: () => ({}),
+    }));
+
+    expect(queryByTestId('card-120')).toBeNull();
+
+    act(() => {
+      document.body.scrollTop = 6400;
+      document.body.dispatchEvent(new Event('scroll', { bubbles: false }));
+      while (rafQueue.length > 0) {
+        const next = rafQueue.shift();
+        next?.(16);
+      }
+    });
+
+    expect(queryByTestId('card-120')).not.toBeNull();
+    jest.restoreAllMocks();
+  });
+
+  it('never wedges RAF scheduling when children stream in while a scroll/resize frame is pending', () => {
+    const rafCallbacks = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    jest
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((cb: FrameRequestCallback) => {
+        const id = nextId++;
+        rafCallbacks.set(id, cb);
+        return id;
+      });
+    jest
+      .spyOn(window, 'cancelAnimationFrame')
+      .mockImplementation((id: number) => {
+        rafCallbacks.delete(id);
+      });
+
+    const makeItems = (count: number) =>
+      Array.from({ length: count }, (_, index) => (
+        <div key={`card-${index}`} data-testid={`card-${index}`}>
+          Card {index}
+        </div>
+      ));
+
+    const { container, rerender, queryByTestId } = render(
+      <VirtualScrollableGrid
+        gridClassName='grid grid-cols-6'
+        minItemWidth={180}
+        maxContentWidth={1200}
+        overscanRows={3}
+      >
+        {makeItems(130)}
+      </VirtualScrollableGrid>
+    );
+
+    const gridRoot = container.firstElementChild as HTMLElement;
+    jest.spyOn(gridRoot, 'getBoundingClientRect').mockImplementation(() => ({
+      top: 120 - document.body.scrollTop,
+      bottom: 15000 - document.body.scrollTop,
+      left: 0,
+      right: 1200,
+      width: 1200,
+      height: 14880,
+      x: 0,
+      y: 120 - document.body.scrollTop,
+      toJSON: () => ({}),
+    }));
+
+    // Queue a pending RAF before streaming update + config update triggers effect cleanup
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(rafCallbacks.size).toBe(1);
+
+    // Rerender with more streamed items AND updated overscanRows (triggers effect cleanup while RAF is pending)
+    rerender(
+      <VirtualScrollableGrid
+        gridClassName='grid grid-cols-6'
+        minItemWidth={180}
+        maxContentWidth={1200}
+        overscanRows={2}
+      >
+        {makeItems(200)}
+      </VirtualScrollableGrid>
+    );
+
+    // Now scroll deep into the list and flush RAF
+    act(() => {
+      document.body.scrollTop = 6400;
+      document.body.dispatchEvent(new Event('scroll', { bubbles: false }));
+      for (const [id, cb] of Array.from(rafCallbacks.entries())) {
+        rafCallbacks.delete(id);
+        cb(32);
+      }
+    });
+
+    expect(queryByTestId('card-120')).not.toBeNull();
+    jest.restoreAllMocks();
   });
 });

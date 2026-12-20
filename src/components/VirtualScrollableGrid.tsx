@@ -44,6 +44,20 @@ const parsePixelValue = (value?: string) => {
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
+function sanitizeMeasureChild(child: React.ReactNode): React.ReactNode {
+  if (!React.isValidElement(child)) {
+    return child;
+  }
+  return React.cloneElement(
+    child as React.ReactElement<Record<string, unknown>>,
+    {
+      ref: undefined,
+      'data-search-item-key': undefined,
+      'data-testid': undefined,
+    }
+  );
+}
+
 export default function VirtualScrollableGrid({
   children,
   gridClassName,
@@ -65,27 +79,69 @@ export default function VirtualScrollableGrid({
 
   childrenRef.current = children;
 
-  const initialLayout: LayoutMetrics = {
-    columns: Math.max(1, mobileColumns),
-    rowHeight: DEFAULT_ROW_HEIGHT,
-    totalRows: Math.ceil(children.length / Math.max(1, mobileColumns)),
-  };
-  const layoutRef = useRef<LayoutMetrics>(initialLayout);
-
-  const [layout, setLayout] = useState<LayoutMetrics>(() => initialLayout);
-  const [range, setRange] = useState({ startRow: 0, endRow: 0 });
-
   const computeFallbackColumns = () => {
-    if (typeof window === 'undefined') return mobileColumns;
-    if (window.innerWidth < 640) return mobileColumns;
+    if (typeof window === 'undefined') return Math.max(1, mobileColumns);
+    if (window.innerWidth < 640) return Math.max(1, mobileColumns);
 
+    const measuredClientWidth = containerRef.current?.clientWidth || 0;
     const containerWidth = Math.min(
-      containerRef.current?.clientWidth ?? window.innerWidth - 32,
+      measuredClientWidth > 0
+        ? measuredClientWidth
+        : Math.max(320, window.innerWidth - 32),
       maxContentWidth
     );
 
-    return Math.max(mobileColumns, Math.floor(containerWidth / minItemWidth));
+    return Math.max(
+      1,
+      Math.max(mobileColumns, Math.floor(containerWidth / minItemWidth))
+    );
   };
+
+  const [layout, setLayout] = useState<LayoutMetrics>(() => {
+    const cols = computeFallbackColumns();
+    return {
+      columns: cols,
+      rowHeight: DEFAULT_ROW_HEIGHT,
+      totalRows: Math.ceil(children.length / cols),
+    };
+  });
+  const layoutRef = useRef<LayoutMetrics>(layout);
+
+  const [range, setRange] = useState(() => {
+    const cols = Math.max(1, layout.columns);
+    const totalRows = Math.ceil(children.length / cols);
+    if (totalRows <= 0) {
+      return { startRow: 0, endRow: 0 };
+    }
+    if (
+      initialTargetIndex != null &&
+      initialTargetIndex >= 0 &&
+      initialTargetIndex < children.length
+    ) {
+      const targetRow = Math.floor(initialTargetIndex / cols);
+      const startRow = clamp(targetRow - overscanRows - 1, 0, totalRows - 1);
+      const endRow = clamp(
+        targetRow + overscanRows + 3,
+        startRow,
+        totalRows - 1
+      );
+      return { startRow, endRow };
+    }
+    if (initialScrollTop != null && initialScrollTop > 0) {
+      const approxRow = Math.floor(initialScrollTop / DEFAULT_ROW_HEIGHT);
+      const startRow = clamp(approxRow - overscanRows - 1, 0, totalRows - 1);
+      const endRow = clamp(
+        approxRow + overscanRows + 4,
+        startRow,
+        totalRows - 1
+      );
+      return { startRow, endRow };
+    }
+    return {
+      startRow: 0,
+      endRow: Math.min(totalRows - 1, overscanRows * 2),
+    };
+  });
 
   const readLayout = (): LayoutMetrics => {
     const currentChildren = childrenRef.current;
@@ -111,33 +167,35 @@ export default function VirtualScrollableGrid({
     let rowHeight = DEFAULT_ROW_HEIGHT;
 
     if (measureItems.length > 0) {
-      const firstTop = measureItems[0].offsetTop;
-      let detectedColumns = 0;
-      let nextRowTop: number | null = null;
+      const firstRect = measureItems[0].getBoundingClientRect();
+      if (firstRect.width > 0 && firstRect.height > 0) {
+        const firstTop = measureItems[0].offsetTop;
+        let detectedColumns = 0;
+        let nextRowTop: number | null = null;
 
-      for (const item of measureItems) {
-        if (Math.abs(item.offsetTop - firstTop) <= SAME_ROW_TOLERANCE) {
-          detectedColumns += 1;
-          continue;
+        for (const item of measureItems) {
+          if (Math.abs(item.offsetTop - firstTop) <= SAME_ROW_TOLERANCE) {
+            detectedColumns += 1;
+            continue;
+          }
+
+          nextRowTop = item.offsetTop;
+          break;
         }
 
-        nextRowTop = item.offsetTop;
-        break;
-      }
+        if (detectedColumns > 0) {
+          columns = Math.max(1, detectedColumns);
+        }
 
-      if (detectedColumns > 0) {
-        columns = Math.max(1, detectedColumns);
-      }
+        const rowGap = measureGrid
+          ? parsePixelValue(window.getComputedStyle(measureGrid).rowGap)
+          : 0;
 
-      const firstItemHeight = measureItems[0].getBoundingClientRect().height;
-      const rowGap = measureGrid
-        ? parsePixelValue(window.getComputedStyle(measureGrid).rowGap)
-        : 0;
-
-      if (nextRowTop != null && nextRowTop > firstTop) {
-        rowHeight = Math.max(120, Math.round(nextRowTop - firstTop));
-      } else if (firstItemHeight > 0) {
-        rowHeight = Math.max(120, Math.round(firstItemHeight + rowGap));
+        if (nextRowTop != null && nextRowTop > firstTop) {
+          rowHeight = Math.max(120, Math.round(nextRowTop - firstTop));
+        } else {
+          rowHeight = Math.max(120, Math.round(firstRect.height + rowGap));
+        }
       }
     }
 
@@ -341,6 +399,10 @@ export default function VirtualScrollableGrid({
     const bodyEl = document.body;
     const documentEl = document.documentElement;
 
+    document.addEventListener('scroll', handleScroll, {
+      capture: true,
+      passive: true,
+    });
     window.addEventListener('scroll', handleScroll, { passive: true });
     bodyEl.addEventListener('scroll', handleScroll, { passive: true });
     documentEl.addEventListener('scroll', handleScroll, { passive: true });
@@ -362,17 +424,20 @@ export default function VirtualScrollableGrid({
     }
 
     return () => {
+      document.removeEventListener('scroll', handleScroll, { capture: true });
       window.removeEventListener('scroll', handleScroll);
       bodyEl.removeEventListener('scroll', handleScroll);
       documentEl.removeEventListener('scroll', handleScroll);
       window.removeEventListener('resize', handleResize);
       window.removeEventListener('orientationchange', handleResize);
       resizeObserver?.disconnect();
-      if (rafRef.current != null) window.cancelAnimationFrame(rafRef.current);
+      if (rafRef.current != null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    children.length,
     gridClassName,
     overscanRows,
     mobileColumns,
@@ -399,9 +464,10 @@ export default function VirtualScrollableGrid({
 
   return (
     <div ref={containerRef} className='relative w-full'>
-      {/* hidden measuring row (first visible row) */}
+      {/* Hidden measuring grid: visibility:hidden preserves full grid box geometry while preventing descendant pointerEvents:'auto' from intercepting clicks */}
       <div
         className='pointer-events-none absolute left-0 top-0 -z-10 w-full opacity-0'
+        style={{ pointerEvents: 'none', visibility: 'hidden' }}
         aria-hidden='true'
       >
         <div ref={measureGridRef} className={gridClassName}>
@@ -409,7 +475,7 @@ export default function VirtualScrollableGrid({
             .slice(0, Math.min(children.length, MAX_MEASURE_ITEMS))
             .map((child, idx) => (
               <div key={`measure-${idx}`} data-virtual-measure-item>
-                {child}
+                {sanitizeMeasureChild(child)}
               </div>
             ))}
         </div>
