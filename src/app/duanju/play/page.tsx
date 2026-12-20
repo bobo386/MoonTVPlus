@@ -24,6 +24,7 @@ import {
 } from '@/lib/db.client';
 import {
   buildEpisodeProgressContentKey,
+  loadCrossSourceLocalEpisodeProgressRecord,
   loadLocalEpisodeProgressRecord,
   saveLocalEpisodeProgress,
 } from '@/lib/episode-progress';
@@ -32,7 +33,10 @@ import {
   loadCustomAdFilterCode,
 } from '@/lib/hls-ad-filter.client';
 import { getPendingSearchReturnUrl } from '@/lib/search-return-state';
-import { appendSpecialSourceParam } from '@/lib/special-source.client';
+import {
+  appendSpecialSourceParam,
+  isSpecialSourceContext,
+} from '@/lib/special-source.client';
 import type { SearchResult } from '@/lib/types';
 import { getVideoResolutionFromM3u8 } from '@/lib/utils';
 
@@ -732,6 +736,10 @@ function DuanjuPlayClient() {
         ? buildEpisodeProgressContentKey({
             doubanId: detail.douban_id,
             tmdbId: detail.tmdb_id,
+            source: detail.source,
+            id: detail.id,
+            totalEpisodes: detail.episodes?.length,
+            isSpecialSource: isSpecialSourceContext(),
             title: detail.title,
             year: detail.year,
             searchType: 'tv',
@@ -773,6 +781,10 @@ function DuanjuPlayClient() {
         const contentTypeKey = buildEpisodeProgressContentKey({
           doubanId: data.douban_id,
           tmdbId: data.tmdb_id,
+          source: data.source,
+          id: data.id,
+          totalEpisodes: data.episodes?.length,
+          isSpecialSource: isSpecialSourceContext(),
           title: data.title,
           year: data.year,
           searchType: 'tv',
@@ -789,10 +801,14 @@ function DuanjuPlayClient() {
           startIndex = Math.min(forced, data.episodes.length - 1);
           startTime = resumeTimeFor(contentTypeKey, startIndex);
         } else {
+          let hasGlobalRecord = false;
+          let activeRecords: Record<string, unknown> = {};
           try {
             const records = await getAllPlayRecords();
+            activeRecords = records;
             const rec = records[generateStorageKey(data.source, data.id)];
             if (rec && rec.index >= 1 && rec.index <= data.episodes.length) {
+              hasGlobalRecord = true;
               startIndex = rec.index - 1;
               // 全局记录也可能停在结尾附近，同样按「看完」规则从头开始
               startTime = tailResumeTime(rec.play_time || 0, rec.total_time || 0);
@@ -800,7 +816,17 @@ function DuanjuPlayClient() {
           } catch {
             /* 忽略 */
           }
-          if (!startTime) startTime = resumeTimeFor(contentTypeKey, startIndex);
+          if (!hasGlobalRecord) {
+            const crossSourceRec = loadCrossSourceLocalEpisodeProgressRecord(
+              contentTypeKey,
+              startIndex,
+              data.source,
+              activeRecords
+            );
+            startTime = crossSourceRec
+              ? tailResumeTime(crossSourceRec.playTime, crossSourceRec.totalTime)
+              : 0;
+          }
         }
         pendingSeekRef.current = startTime > 2 ? startTime : 0;
         setEpisodeIndex(startIndex);
@@ -900,12 +926,16 @@ function DuanjuPlayClient() {
     const key = buildEpisodeProgressContentKey({
       doubanId: d.douban_id,
       tmdbId: d.tmdb_id,
+      source: d.source,
+      id: d.id,
+      totalEpisodes: d.episodes?.length,
+      isSpecialSource: isSpecialSourceContext(),
       title: d.title,
       year: d.year,
       searchType: 'tv',
     });
     const idx = episodeIndexRef.current;
-    saveLocalEpisodeProgress(key, idx, t, total);
+    saveLocalEpisodeProgress(key, idx, t, total, generateStorageKey(d.source, d.id));
     void savePlayRecord(d.source, d.id, {
       title: d.title,
       source_name: d.source_name,
@@ -949,6 +979,10 @@ function DuanjuPlayClient() {
       const key = buildEpisodeProgressContentKey({
         doubanId: d.douban_id,
         tmdbId: d.tmdb_id,
+        source: d.source,
+        id: d.id,
+        totalEpisodes: d.episodes?.length,
+        isSpecialSource: isSpecialSourceContext(),
         title: d.title,
         year: d.year,
         searchType: 'tv',

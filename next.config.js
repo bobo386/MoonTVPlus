@@ -92,6 +92,29 @@ const createNextConfig = (phase) => {
     ],
   },
 
+  async headers() {
+    return [
+      {
+        source: '/sw.js',
+        headers: [
+          {
+            key: 'Cache-Control',
+            value: 'no-cache, no-store, must-revalidate',
+          },
+        ],
+      },
+      {
+        source: '/push-sw.js',
+        headers: [
+          {
+            key: 'Cache-Control',
+            value: 'no-cache, no-store, must-revalidate',
+          },
+        ],
+      },
+    ];
+  },
+
   webpack(config, { isServer, dev }) {
     if (lowMemory && dev) {
       // 默认保留 webpack 并发；更小的服务器可按需显式降低。

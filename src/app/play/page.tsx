@@ -75,6 +75,7 @@ import {
 import { appendSpecialSourceParam, isSpecialSourceContext } from '@/lib/special-source.client';
 import {
   buildEpisodeProgressContentKey,
+  loadCrossSourceLocalEpisodeProgress,
   loadLocalEpisodeProgress,
   pruneLocalEpisodeProgressStorage,
   saveLocalEpisodeProgress,
@@ -1000,6 +1001,10 @@ function PlayPageClient() {
       buildEpisodeProgressContentKey({
         doubanId: videoDoubanId || detail?.douban_id,
         tmdbId: detail?.tmdb_id,
+        source: detail?.source || currentSource,
+        id: detail?.id || currentId,
+        totalEpisodes: detail?.episodes?.length,
+        isSpecialSource: isSpecialSourceContext(),
         title: detail?.title || videoTitle || initialEpisodeProgressTitle,
         year: pickEpisodeProgressYear(
           detail?.year,
@@ -1009,7 +1014,12 @@ function PlayPageClient() {
         searchType,
       }),
     [
+      currentId,
+      currentSource,
       detail?.douban_id,
+      detail?.episodes?.length,
+      detail?.id,
+      detail?.source,
       detail?.title,
       detail?.tmdb_id,
       detail?.year,
@@ -6056,6 +6066,7 @@ function PlayPageClient() {
         };
 
         setNeedPrefer(false);
+        resumeTimeRef.current = null;
         setCurrentSource('directplay');
         setCurrentId(currentId);
         setVideoTitle('直链播放');
@@ -6384,6 +6395,10 @@ function PlayPageClient() {
         const detailEpisodeProgressContentKey = buildEpisodeProgressContentKey({
           doubanId: detailData.douban_id,
           tmdbId: detailData.tmdb_id,
+          source: detailData.source,
+          id: detailData.id,
+          totalEpisodes: detailData.episodes?.length,
+          isSpecialSource: isSpecialSourceContext(),
           title:
             detailData.title ||
             videoTitleRef.current ||
@@ -6394,6 +6409,7 @@ function PlayPageClient() {
           ),
           searchType,
         });
+        episodeProgressContentKeyRef.current = detailEpisodeProgressContentKey;
         const allRecords = await getAllPlayRecords();
         if (shouldAbortInit()) return;
         const key = generateStorageKey(detailData.source, detailData.id);
@@ -6434,21 +6450,26 @@ function PlayPageClient() {
             console.log('[Play] 使用播放记录集数:', initialIndex);
           }
         } else {
-          // 没有播放记录
+          // 没有播放记录：仅允许在存在其他来源的同作品活跃播放记录时跨源续播，
+          // 避免全新视频或已删除记录的视频误跳到历史时间点
           if (detailData.initialEpisodeIndex !== undefined) {
             // 使用点击的文件集数
             initialIndex = detailData.initialEpisodeIndex;
-            resumeTimeRef.current = loadLocalEpisodeProgress(
+            resumeTimeRef.current = loadCrossSourceLocalEpisodeProgress(
               detailEpisodeProgressContentKey,
-              initialIndex
+              initialIndex,
+              detailData.source,
+              allRecords
             );
             console.log('[Play] 没有播放记录，使用点击的文件集数:', initialIndex);
           } else {
             // 默认从第0集开始
             initialIndex = 0;
-            resumeTimeRef.current = loadLocalEpisodeProgress(
+            resumeTimeRef.current = loadCrossSourceLocalEpisodeProgress(
               detailEpisodeProgressContentKey,
-              initialIndex
+              initialIndex,
+              detailData.source,
+              allRecords
             );
             console.log('[Play] 没有播放记录，从第0集开始');
           }
@@ -6733,6 +6754,10 @@ function PlayPageClient() {
       const newEpisodeProgressContentKey = buildEpisodeProgressContentKey({
         doubanId: newDetail.douban_id,
         tmdbId: newDetail.tmdb_id,
+        source: newSource,
+        id: newId,
+        totalEpisodes: newDetail.episodes?.length,
+        isSpecialSource: isSpecialSourceContext(),
         title:
           newDetail.title ||
           newTitle ||
@@ -6828,7 +6853,8 @@ function PlayPageClient() {
           newEpisodeProgressContentKey,
           targetIndex,
           resumeTime,
-          currentDuration
+          currentDuration,
+          generateStorageKey(newSource, newId)
         );
 
         try {
@@ -6864,6 +6890,7 @@ function PlayPageClient() {
       }
 
       if (isStaleSwitch()) return;
+      episodeProgressContentKeyRef.current = newEpisodeProgressContentKey;
       // newSource 已经是完整格式
       setCurrentSource(newSource);
       setCurrentId(newId);
@@ -7072,11 +7099,16 @@ function PlayPageClient() {
     }
 
     try {
+      const storageKey =
+        currentSourceRef.current && currentIdRef.current
+          ? generateStorageKey(currentSourceRef.current, currentIdRef.current)
+          : undefined;
       saveLocalEpisodeProgress(
         episodeProgressContentKeyRef.current,
         currentEpisodeIndexRef.current,
         currentTime,
-        duration
+        duration,
+        storageKey
       );
     } catch (error) {
       console.warn('[Play] Failed to save local episode progress before episode switch:', error);
@@ -7975,7 +8007,8 @@ function PlayPageClient() {
         episodeProgressContentKeyRef.current,
         currentEpisodeIndexRef.current,
         currentTime,
-        duration
+        duration,
+        generateStorageKey(currentSourceRef.current, currentIdRef.current)
       );
 
       await savePlayRecord(currentSourceRef.current, currentIdRef.current, {

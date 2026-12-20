@@ -16,6 +16,7 @@
 
 import { getAuthInfoFromBrowserCookie, clearAuthCookie } from './auth';
 import { normalizeEpisodeFilterConfig } from './episode-filter';
+import { clearLocalEpisodeProgressForDeletedPlayRecords } from './episode-progress';
 import { MangaReadRecord, MangaShelfItem } from './manga.types';
 import {
   filterRecordsBySpecialSourceContext,
@@ -1035,9 +1036,16 @@ export async function deletePlayRecord(
   // 数据库存储模式：乐观更新策略（包括 redis 和 upstash）
   if (STORAGE_TYPE !== 'localstorage') {
     // 立即更新缓存
-    const cachedRecords = cacheManager.getCachedPlayRecords() || {};
+    const existingCachedRecords = cacheManager.getCachedPlayRecords();
+    const cachedRecords = existingCachedRecords
+      ? { ...existingCachedRecords }
+      : {};
     delete cachedRecords[key];
     cacheManager.cachePlayRecords(cachedRecords);
+    clearLocalEpisodeProgressForDeletedPlayRecords(
+      [key],
+      existingCachedRecords ? cachedRecords : undefined
+    );
 
     // 触发立即更新事件
     window.dispatchEvent(
@@ -1069,6 +1077,7 @@ export async function deletePlayRecord(
     const allRecords = await getAllPlayRecordsRaw();
     delete allRecords[key];
     localStorage.setItem(PLAY_RECORDS_KEY, JSON.stringify(allRecords));
+    clearLocalEpisodeProgressForDeletedPlayRecords([key], allRecords);
     window.dispatchEvent(
       new CustomEvent('playRecordsUpdated', {
         detail: allRecords,
@@ -1091,11 +1100,18 @@ export async function deletePlayRecords(keys: string[]): Promise<void> {
 
   // 数据库存储模式：一次性乐观更新 + 一次 API 请求
   if (STORAGE_TYPE !== 'localstorage') {
-    const cachedRecords = cacheManager.getCachedPlayRecords() || {};
+    const existingCachedRecords = cacheManager.getCachedPlayRecords();
+    const cachedRecords = existingCachedRecords
+      ? { ...existingCachedRecords }
+      : {};
     uniqueKeys.forEach((key) => {
       delete cachedRecords[key];
     });
     cacheManager.cachePlayRecords(cachedRecords);
+    clearLocalEpisodeProgressForDeletedPlayRecords(
+      uniqueKeys,
+      existingCachedRecords ? cachedRecords : undefined
+    );
 
     window.dispatchEvent(
       new CustomEvent('playRecordsUpdated', {
@@ -1129,6 +1145,7 @@ export async function deletePlayRecords(keys: string[]): Promise<void> {
       delete allRecords[key];
     });
     localStorage.setItem(PLAY_RECORDS_KEY, JSON.stringify(allRecords));
+    clearLocalEpisodeProgressForDeletedPlayRecords(uniqueKeys, allRecords);
     window.dispatchEvent(
       new CustomEvent('playRecordsUpdated', {
         detail: allRecords,

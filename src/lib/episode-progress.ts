@@ -1,6 +1,8 @@
 const EPISODE_PROGRESS_PREFIX = 'moontv_episode_progress:';
 const EPISODE_PROGRESS_MAX_SHOWS = 20;
 const EPISODE_PROGRESS_MAX_AGE_MS = 1000 * 60 * 60 * 24 * 120;
+const EPISODE_PROGRESS_SCHEMA_VERSION = 2;
+const EPISODE_PROGRESS_MAX_SOURCE_KEYS = 20;
 
 export interface LocalEpisodeProgressRecord {
   playTime: number;
@@ -11,18 +13,54 @@ export interface LocalEpisodeProgressRecord {
 interface EpisodeProgressContentIdentity {
   doubanId?: number | string;
   tmdbId?: number | string;
+  source?: string;
+  id?: string;
+  totalEpisodes?: number;
+  isSpecialSource?: boolean;
   title?: string;
   year?: string;
   searchType?: string;
 }
 
 interface LocalEpisodeProgressStore {
+  version?: number;
   updatedAt: number;
+  sourceKeys?: string[];
   episodes: Record<string, LocalEpisodeProgressRecord>;
 }
 
 function isBrowser() {
   return typeof window !== 'undefined';
+}
+
+function isStrongContentIdKey(contentKey: string) {
+  return contentKey.startsWith('douban:') || contentKey.startsWith('tmdb:');
+}
+
+function isItemScopedContentKey(contentKey: string) {
+  return contentKey.startsWith('item:');
+}
+
+function extractSourceFromStorageKey(storageKey: string): string {
+  const separatorIndex = storageKey.indexOf('+');
+  return separatorIndex > 0 ? storageKey.slice(0, separatorIndex) : storageKey;
+}
+
+function normalizeSourceKeys(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+
+  const normalized = Array.from(
+    new Set(
+      value
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim())
+        .filter(Boolean)
+    )
+  ).slice(-EPISODE_PROGRESS_MAX_SOURCE_KEYS);
+
+  return normalized.length > 0 ? normalized : undefined;
 }
 
 function isQuotaExceededError(error: unknown) {
@@ -56,13 +94,32 @@ function parseEpisodeProgressRecord(
 }
 
 function normalizeEpisodeProgressStore(
-  value: unknown
+  value: unknown,
+  contentKey?: string
 ): { store: LocalEpisodeProgressStore | null; changed: boolean } {
   if (!value || typeof value !== 'object') {
     return { store: null, changed: false };
   }
 
   const parsed = value as Partial<LocalEpisodeProgressStore>;
+  const rawVersion = Number(parsed.version);
+  const version =
+    Number.isFinite(rawVersion) && rawVersion >= 1
+      ? Math.floor(rawVersion)
+      : undefined;
+
+  // Discard unversioned legacy title-based entries created by older builds that
+  // keyed local episode progress by search keyword (`stitle`), preventing stale
+  // cross-video jumps after upgrading.
+  if (
+    contentKey &&
+    !isStrongContentIdKey(contentKey) &&
+    !isItemScopedContentKey(contentKey) &&
+    (version ?? 0) < EPISODE_PROGRESS_SCHEMA_VERSION
+  ) {
+    return { store: null, changed: true };
+  }
+
   const rawEpisodes = parsed.episodes;
   if (!rawEpisodes || typeof rawEpisodes !== 'object') {
     return { store: null, changed: false };
@@ -106,9 +163,13 @@ function normalizeEpisodeProgressStore(
     changed = true;
   }
 
+  const sourceKeys = normalizeSourceKeys(parsed.sourceKeys);
+
   return {
     store: {
+      ...(version ? { version } : {}),
       updatedAt: normalizedUpdatedAt,
+      ...(sourceKeys ? { sourceKeys } : {}),
       episodes,
     },
     changed,
@@ -128,7 +189,7 @@ function readEpisodeProgressStore(contentKey: string): LocalEpisodeProgressStore
 
   try {
     const parsed = JSON.parse(raw);
-    const { store, changed } = normalizeEpisodeProgressStore(parsed);
+    const { store, changed } = normalizeEpisodeProgressStore(parsed, contentKey);
 
     if (!store) {
       localStorage.removeItem(key);
@@ -155,13 +216,19 @@ function collectEpisodeProgressEntries() {
     localStorage.key(index)
   ).filter((key): key is string => Boolean(key));
 
-  const entries: Array<{ key: string; updatedAt: number }> = [];
+  const entries: Array<{
+    key: string;
+    contentKey: string;
+    updatedAt: number;
+    store: LocalEpisodeProgressStore;
+  }> = [];
 
   for (const key of keys) {
     if (!key.startsWith(EPISODE_PROGRESS_PREFIX)) {
       continue;
     }
 
+    const contentKey = key.slice(EPISODE_PROGRESS_PREFIX.length);
     const raw = localStorage.getItem(key);
     if (!raw) {
       localStorage.removeItem(key);
@@ -170,7 +237,10 @@ function collectEpisodeProgressEntries() {
 
     try {
       const parsed = JSON.parse(raw);
-      const { store, changed } = normalizeEpisodeProgressStore(parsed);
+      const { store, changed } = normalizeEpisodeProgressStore(
+        parsed,
+        contentKey
+      );
       if (!store) {
         localStorage.removeItem(key);
         continue;
@@ -182,7 +252,9 @@ function collectEpisodeProgressEntries() {
 
       entries.push({
         key,
+        contentKey,
         updatedAt: store.updatedAt,
+        store,
       });
     } catch {
       localStorage.removeItem(key);
@@ -235,6 +307,14 @@ function buildLegacyEpisodeProgressContentKey(
 export function buildEpisodeProgressContentKey(
   identity: EpisodeProgressContentIdentity
 ) {
+  const source = String(identity.source || '').trim();
+  const id = String(identity.id || '').trim();
+
+  // Direct play URLs share a static title ("直链播放"); isolate strictly by item.
+  if (source === 'directplay' && id) {
+    return `item:${source}+${id}`;
+  }
+
   const doubanId = normalizeContentIdentityId(identity.doubanId);
   if (doubanId) {
     return `douban:${doubanId}`;
@@ -244,6 +324,18 @@ export function buildEpisodeProgressContentKey(
   if (tmdbId) {
     const searchType = String(identity.searchType || '').trim().toLowerCase();
     return searchType ? `tmdb:${searchType}:${tmdbId}` : `tmdb:${tmdbId}`;
+  }
+
+  const isSingleEpisode =
+    typeof identity.totalEpisodes === 'number' &&
+    Number.isFinite(identity.totalEpisodes) &&
+    identity.totalEpisodes > 0 &&
+    identity.totalEpisodes <= 1;
+
+  // Videos without a canonical Douban/TMDB ID that are single-episode or from
+  // special sources often share generic/similar titles across distinct items.
+  if (source && id && (identity.isSpecialSource || isSingleEpisode)) {
+    return `item:${source}+${id}`;
   }
 
   return buildLegacyEpisodeProgressContentKey(identity);
@@ -283,6 +375,140 @@ export function loadLocalEpisodeProgress(
     : null;
 }
 
+/**
+ * Loads local episode progress for a video that does NOT have its own entry in
+ * `activePlayRecords[currentSource+currentId]`. Only allows resuming when the
+ * stored progress belongs to an active, non-deleted play record from another
+ * source for the same canonical work (preventing brand-new or deleted videos
+ * from jumping to another item's timestamp).
+ */
+export function loadCrossSourceLocalEpisodeProgressRecord(
+  contentKey: string | null,
+  episodeIndex: number,
+  currentSource: string,
+  activePlayRecords: Record<string, unknown>
+): LocalEpisodeProgressRecord | null {
+  if (!contentKey || isItemScopedContentKey(contentKey)) {
+    return null;
+  }
+
+  const store = readEpisodeProgressStore(contentKey);
+  if (!store) {
+    return null;
+  }
+
+  const record = store.episodes[String(episodeIndex)] || null;
+  if (!record) {
+    return null;
+  }
+
+  const activeKeys = Object.keys(activePlayRecords || {});
+  if (activeKeys.length === 0) {
+    return null;
+  }
+
+  if (store.sourceKeys && store.sourceKeys.length > 0) {
+    const normalizedCurrentSource = currentSource.trim();
+    const hasOtherActiveSource = store.sourceKeys.some((savedKey) => {
+      if (!Object.prototype.hasOwnProperty.call(activePlayRecords, savedKey)) {
+        return false;
+      }
+      return (
+        !normalizedCurrentSource ||
+        extractSourceFromStorageKey(savedKey) !== normalizedCurrentSource
+      );
+    });
+    return hasOtherActiveSource ? record : null;
+  }
+
+  // Pre-sourceKeys strong ID entries (`douban:` / `tmdb:`) remain resumable
+  // while the user still has active play records.
+  return isStrongContentIdKey(contentKey) ? record : null;
+}
+
+export function loadCrossSourceLocalEpisodeProgress(
+  contentKey: string | null,
+  episodeIndex: number,
+  currentSource: string,
+  activePlayRecords: Record<string, unknown>
+): number | null {
+  const record = loadCrossSourceLocalEpisodeProgressRecord(
+    contentKey,
+    episodeIndex,
+    currentSource,
+    activePlayRecords
+  );
+  if (!record) {
+    return null;
+  }
+
+  return Number.isFinite(record.playTime) && record.playTime > 1
+    ? Math.floor(record.playTime)
+    : null;
+}
+
+export function clearLocalEpisodeProgressForDeletedPlayRecords(
+  deletedStorageKeys: string[],
+  remainingRecords?: Record<string, { title?: string; year?: string }>
+) {
+  if (!isBrowser()) {
+    return;
+  }
+
+  const deletedSet = new Set(
+    deletedStorageKeys.map((key) => key.trim()).filter(Boolean)
+  );
+  if (deletedSet.size === 0) {
+    return;
+  }
+
+  const entries = collectEpisodeProgressEntries();
+  if (remainingRecords && Object.keys(remainingRecords).length === 0) {
+    entries.forEach(({ key }) => {
+      localStorage.removeItem(key);
+    });
+    return;
+  }
+
+  entries.forEach(({ key, contentKey, store }) => {
+    if (isItemScopedContentKey(contentKey)) {
+      const itemStorageKey = contentKey.slice('item:'.length);
+      if (deletedSet.has(itemStorageKey)) {
+        localStorage.removeItem(key);
+      }
+      return;
+    }
+
+    if (!store.sourceKeys || store.sourceKeys.length === 0) {
+      return;
+    }
+
+    const nextSourceKeys = store.sourceKeys.filter(
+      (sourceKey) => !deletedSet.has(sourceKey)
+    );
+    if (nextSourceKeys.length === store.sourceKeys.length) {
+      return;
+    }
+
+    if (nextSourceKeys.length === 0) {
+      localStorage.removeItem(key);
+      return;
+    }
+
+    try {
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          ...store,
+          sourceKeys: nextSourceKeys,
+        })
+      );
+    } catch {
+      localStorage.removeItem(key);
+    }
+  });
+}
+
 export function pruneLocalEpisodeProgressStorage(
   maxShows = EPISODE_PROGRESS_MAX_SHOWS
 ) {
@@ -307,7 +533,8 @@ export function saveLocalEpisodeProgress(
   contentKey: string | null,
   episodeIndex: number,
   playTime: number,
-  totalTime: number
+  totalTime: number,
+  sourceKey?: string
 ) {
   if (
     !isBrowser() ||
@@ -322,8 +549,15 @@ export function saveLocalEpisodeProgress(
   const now = Date.now();
   const currentStore = readEpisodeProgressStore(contentKey);
   const shouldPruneAfterSave = !currentStore;
+  const normalizedSourceKey = sourceKey?.trim();
+  const mergedSourceKeys = normalizeSourceKeys([
+    ...(currentStore?.sourceKeys || []),
+    ...(normalizedSourceKey ? [normalizedSourceKey] : []),
+  ]);
   const nextStore: LocalEpisodeProgressStore = {
+    version: EPISODE_PROGRESS_SCHEMA_VERSION,
     updatedAt: now,
+    ...(mergedSourceKeys ? { sourceKeys: mergedSourceKeys } : {}),
     episodes: {
       ...(currentStore?.episodes || {}),
       [String(episodeIndex)]: {
